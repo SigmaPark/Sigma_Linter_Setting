@@ -6,10 +6,15 @@ repo=$(cd "$(dirname "$self")/.." && pwd -P)
 config=$repo/.clang-tidy
 build=${SLINT_BUILD_DIR:-}
 exts='c cc cpp cxx c++ h hh hpp hxx h++ ipp inl tpp cu cuh'
+mode=files
 
 usage() {
 	cat <<EOF
-usage: slint [-c <config>] [-p <build-dir>] <file|dir>...
+usage: slint [-c <config>] [-p <build-dir>] <file|dir>...      whole files
+       slint [-c <config>] [-p <build-dir>] --diff [<rev>]      lines changed since <rev> (default HEAD)
+       slint [-c <config>] [-p <build-dir>] --diff <a>..<b>     lines changed between two revisions
+       slint [-c <config>] [-p <build-dir>] --commit <rev>      lines changed by one commit
+       slint [-c <config>] [-p <build-dir>] --staged            lines staged for the next commit
 
 exit: 0 no rule violated, 1 rule violated, 2 could not check
 EOF
@@ -139,20 +144,80 @@ run_files() {
 		tidy_one "$f" "$db" | tee -a "$out"
 		files=$((files + 1))
 	done < "$list"
-	rules=$(count "$rule_re" "$out")
-	indicators=$(count "$indicator_re" "$out")
-	broken=$(count "$broken_re" "$out")
-	echo "slint: $rules rule violation(s), $indicators indicator warning(s) in $files file(s)"
-	if [ "$broken" -gt 0 ] || [ "$unchecked" -gt 0 ]; then
-		echo "slint: $broken compile error(s), $unchecked file(s) without a compile database; those were not fully checked" >&2
+	report "$out" "$files file(s)" "$unchecked"
+}
+
+report() {
+	rules=$(count "$rule_re" "$1")
+	indicators=$(count "$indicator_re" "$1")
+	broken=$(count "$broken_re" "$1")
+	echo "slint: $rules rule violation(s), $indicators indicator warning(s) in $2"
+	if [ "$broken" -gt 0 ] || [ "$3" -gt 0 ]; then
+		echo "slint: $broken compile error(s), $3 file(s) without a compile database; those were not fully checked" >&2
 	fi
 	if [ "$rules" -gt 0 ]; then
 		exit 1
 	fi
-	if [ "$broken" -gt 0 ] || [ "$unchecked" -gt 0 ]; then
+	if [ "$broken" -gt 0 ] || [ "$3" -gt 0 ]; then
 		exit 2
 	fi
 	exit 0
+}
+
+python_bin() {
+	for p in python3 python; do
+		if command -v "$p" >/dev/null 2>&1; then
+			command -v "$p"
+			return
+		fi
+	done
+	return 1
+}
+
+diff_script() {
+	if [ -n "${SLINT_CLANG_TIDY_DIFF:-}" ]; then
+		printf '%s\n' "$SLINT_CLANG_TIDY_DIFF"
+		return
+	fi
+	suffix=$(basename "$tidy")
+	suffix=${suffix#clang-tidy}
+	suffix=${suffix%.exe}
+	for c in "clang-tidy-diff$suffix.py" "clang-tidy-diff$suffix" clang-tidy-diff.py clang-tidy-diff; do
+		if command -v "$c" >/dev/null 2>&1; then
+			command -v "$c"
+			return
+		fi
+	done
+	real=$(readlink -f "$tidy" 2>/dev/null || printf '%s\n' "$tidy")
+	c=$(dirname "$real")/../share/clang/clang-tidy-diff.py
+	if [ -f "$c" ]; then
+		printf '%s\n' "$c"
+		return
+	fi
+	return 1
+}
+
+ext_regex() {
+	printf '.*\\.('
+	printf '%s' "$exts" | sed 's/+/\\+/g; s/ /|/g'
+	printf ')'
+}
+
+run_diff() {
+	root=$(git rev-parse --show-toplevel 2>/dev/null) || die "not inside a git repository"
+	cd "$root"
+	db=$(find_db "$root") && [ -n "$db" ] || die "no compile_commands.json for $root (configure with CMAKE_EXPORT_COMPILE_COMMANDS=ON or pass -p)"
+	py=$(python_bin) || die "python was not found; it runs clang-tidy-diff"
+	script=$(diff_script) || die "clang-tidy-diff was not found (set SLINT_CLANG_TIDY_DIFF)"
+	out=$(mktemp)
+	trap 'rm -f "$out"' EXIT
+	git diff -U0 --no-color --no-ext-diff "$@" \
+		| "$py" "$script" -p1 -quiet -hide-progress -iregex "$(ext_regex)" \
+			-clang-tidy-binary "$tidy" -config-file "$config" -path "$db" 2>&1 \
+		| grep -Ev '^[0-9]+ (warning|error)s? (and [0-9]+ (warning|error)s? )?generated\.$|^No relevant changes found\.$' \
+		| tee "$out" \
+		|| true
+	report "$out" "the changed lines" 0
 }
 
 while [ $# -gt 0 ]; do
@@ -167,6 +232,11 @@ while [ $# -gt 0 ]; do
 			build=$2
 			shift
 			;;
+		--diff|--staged|--commit)
+			mode=$1
+			shift
+			break
+			;;
 		-h|--help) usage; exit 0 ;;
 		--) shift; break ;;
 		-*) echo "slint: unknown option: $1" >&2; usage >&2; exit 2 ;;
@@ -176,6 +246,24 @@ while [ $# -gt 0 ]; do
 done
 
 [ -f "$config" ] || die "no configuration at $config"
+config=$(abs_path "$config")
+if [ -n "$build" ]; then
+	build=$(cd "$build" 2>/dev/null && pwd -P) || die "no such build directory"
+fi
 tidy=$(tidy_bin) || die "clang-tidy was not found (set SLINT_CLANG_TIDY or put clang-tidy on PATH)"
 
-run_files "$@"
+case "$mode" in
+	files) run_files "$@" ;;
+	--staged)
+		[ $# -eq 0 ] || { usage >&2; exit 2; }
+		run_diff --cached
+		;;
+	--diff)
+		[ $# -le 1 ] || { usage >&2; exit 2; }
+		run_diff "${1:-HEAD}"
+		;;
+	--commit)
+		[ $# -eq 1 ] || { usage >&2; exit 2; }
+		run_diff "$1^" "$1"
+		;;
+esac
