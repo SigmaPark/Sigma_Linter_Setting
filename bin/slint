@@ -24,11 +24,9 @@ exit: 0 no rule violated, 1 rule violated, 2 could not check
 EOF
 }
 
-die_status=2
-
 die() {
 	echo "slint: $*" >&2
-	exit "$die_status"
+	exit 2
 }
 
 tidy_bin() {
@@ -359,6 +357,7 @@ else:
     delta = str(n(t.get("new_string")) - n(t.get("old_string")))
 print(t.get("file_path") or "")
 print(delta)
+print(d.get("session_id") or "")
 '
 }
 
@@ -372,11 +371,14 @@ nolint_added_by_write() {
 	echo $((now - before))
 }
 
+json_escape() {
+	printf '%s' "$1" \
+		| sed 's/\\/\\\\/g; s/"/\\"/g; s/	/\\t/g' \
+		| awk '{ printf "%s%s", (NR > 1 ? "\\n" : ""), $0 }'
+}
+
 hook_context() {
-	"$py" -c '
-import json, sys
-print(json.dumps({"hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": sys.argv[1]}}))
-' "$1"
+	printf '{"hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": "%s"}}\n' "$(json_escape "$1")"
 }
 
 rule_blocks() {
@@ -384,6 +386,14 @@ rule_blocks() {
 		/^[^ ].*:[0-9]+:[0-9]+: (fatal error|error|warning|note): / { keep = ($0 ~ re) || (keep && / note: /) }
 		keep
 	' "$1"
+}
+
+kept_blocks() {
+	awk '
+		NR == FNR { k[$0] = 1; next }
+		/^[^ ].*:[0-9]+:[0-9]+: (fatal error|error|warning|note): / { keep = ($0 in k) || (keep && / note: /) }
+		keep
+	' "$1" "$2"
 }
 
 indicator_tally() {
@@ -403,44 +413,107 @@ changed_lines() {
 	fi
 }
 
+strikes() {
+	"$py" - "$1" "$2" "$3" "$rule_re" "${SLINT_STRIKES:-3}" <<'EOF'
+import json, os, re, sys
+state_path, target, out_path, rule_re, limit = sys.argv[1:6]
+try:
+    with open(state_path) as f:
+        state = json.load(f)
+except (OSError, ValueError):
+    state = {}
+before = state.get(target, {})
+now = {}
+verdicts = []
+with open(out_path, errors="replace") as f:
+    for line in f:
+        line = line.rstrip("\n")
+        if not re.search(rule_re, line):
+            continue
+        m = re.match(r"^.*?:\d+:\d+: (?:error|warning): (.*)$", line)
+        key = m.group(1) if m else line
+        now[key] = now.get(key) or before.get(key, 0) + 1
+        verdicts.append(("GIVEUP" if now[key] >= int(limit) else "BLOCK") + "\t" + line)
+if now:
+    state[target] = now
+else:
+    state.pop(target, None)
+os.makedirs(os.path.dirname(state_path), exist_ok=True)
+with open(state_path, "w") as f:
+    json.dump(state, f)
+print("\n".join(verdicts))
+EOF
+}
+
+unable() {
+	hook_context "slint: 검사 불가 (could not check) $1: $2. Report it to the user as 검사 불가."
+	exit 0
+}
+
 run_hook() {
-	py=$(python_bin) || exit 0
-	fields=$(hook_fields) || exit 0
+	input=$(cat)
+	py=$(python_bin) || py=
+	if [ -n "$py" ]; then
+		fields=$(printf '%s' "$input" | hook_fields) || fields=
+	else
+		fields=$(printf '%s' "$input" | sed -n 's/.*"file_path" *: *"\([^"]*\)".*/\1/p' | head -n 1)
+	fi
 	f=$(printf '%s\n' "$fields" | sed -n 1p)
 	delta=$(printf '%s\n' "$fields" | sed -n 2p)
+	session=$(printf '%s\n' "$fields" | sed -n 3p)
 	[ -n "$f" ] && [ -f "$f" ] && is_source "$f" || exit 0
 	f=$(abs_path "$f")
+	[ -n "$py" ] || unable "$f" "Python was not found"
+	if reason=$(setup_tools 2>&1); then
+		setup_tools
+	else
+		unable "$f" "${reason#slint: }"
+	fi
 	if [ "$delta" = write ]; then
 		delta=$(nolint_added_by_write "$f")
 	fi
 	if [ "${delta:-0}" -gt 0 ]; then
 		cat >&2 <<EOF
 slint: NOLINT was added to $f.
-Silencing a check is not a fix. Remove the NOLINT, then either fix the code
-or leave it as it was and report the warning to the user.
+NOLINT needs the user's approval before it is written. Unless the user has approved
+this very NOLINT, remove it and fix the code instead (report 수정 실패 if that fails).
+If the user did approve it, keep it and list it in your report.
 EOF
 		exit 2
 	fi
 	if ! db=$(find_db "$(dirname "$f")") || [ -z "$db" ]; then
-		hook_context "slint: $f was not checked: no compile_commands.json for this project."
-		exit 0
+		unable "$f" "no compile_commands.json for this project"
 	fi
 	lines=$(changed_lines "$f")
 	out=$(mktemp)
-	trap 'rm -f "$out"' EXIT
+	keep=$(mktemp)
+	trap 'rm -f "$out" "$keep"' EXIT
 	tidy_one "$f" "$db" "$lines" > "$out"
-	rules=$(count "$rule_re" "$out")
-	if [ "$rules" -gt 0 ]; then
+	if [ "$(count "$broken_re" "$out")" -gt 0 ] && [ "$(count "$rule_re" "$out")" -eq 0 ]; then
+		hook_context "slint: $f does not compile at the moment, so it was not checked. If it still does not compile when you finish, report it to the user as 검사 불가."
+		exit 0
+	fi
+	state=${XDG_CACHE_HOME:-$HOME/.cache}/slint/sessions/${session:-none}.json
+	verdicts=$(strikes "$state" "$f" "$out")
+	printf '%s\n' "$verdicts" | sed -n 's/^BLOCK	//p' > "$keep"
+	given=$(printf '%s\n' "$verdicts" | sed -n 's/^GIVEUP	//p')
+	if [ -s "$keep" ]; then
 		{
-			echo "slint: $rules rule violation(s) in $f. Fix every one before going on."
-			echo "Do not add NOLINT and do not change the lint configuration; if a fix is impossible, say so to the user."
+			echo "slint: $(wc -l < "$keep" | tr -d ' ') rule violation(s) in $f. Fix every one before going on."
+			echo "Do not add NOLINT without the user's approval and do not change the lint configuration."
 			echo
-			rule_blocks "$out"
+			kept_blocks "$keep" "$out"
+			if [ -n "$given" ]; then
+				echo
+				echo "These failed ${SLINT_STRIKES:-3} times for the same reason. Stop editing for them; report them to the user as 수정 실패:"
+				printf '%s\n' "$given"
+			fi
 		} >&2
 		exit 2
 	fi
-	if [ "$(count "$broken_re" "$out")" -gt 0 ]; then
-		hook_context "slint: $f was not fully checked: it does not compile yet."
+	if [ -n "$given" ]; then
+		hook_context "slint: these rule violations in $f failed ${SLINT_STRIKES:-3} times for the same reason. Stop editing for them; report them to the user as 수정 실패:
+$given"
 		exit 0
 	fi
 	if [ "$(count "$indicator_re" "$out")" -gt 0 ]; then
@@ -460,6 +533,21 @@ run_which() {
 		echo "python          $p"
 	else
 		echo "python          (not found: --hook and the diff modes are unavailable)"
+	fi
+}
+
+setup_tools() {
+	[ -f "$config" ] || die "no configuration at $config"
+	config=$(abs_path "$config")
+	if [ -n "$build" ]; then
+		build=$(cd "$build" 2>/dev/null && pwd -P) || die "no such build directory"
+	fi
+	tidy=$(tidy_bin) || die "clang-tidy was not found (set SLINT_CLANG_TIDY or put clang-tidy on PATH)"
+	custom=
+	if grep -q '^CustomChecks:' "$config"; then
+		"$tidy" --help 2>/dev/null | grep -q -- '--experimental-custom-checks' \
+			|| die "$tidy is too old for $config: its CustomChecks need clang-tidy 21 or later"
+		custom=--experimental-custom-checks
 	fi
 }
 
@@ -488,20 +576,8 @@ while [ $# -gt 0 ]; do
 	shift
 done
 
-if [ "$mode" = --hook ]; then
-	die_status=1
-fi
-[ -f "$config" ] || die "no configuration at $config"
-config=$(abs_path "$config")
-if [ -n "$build" ]; then
-	build=$(cd "$build" 2>/dev/null && pwd -P) || die "no such build directory"
-fi
-tidy=$(tidy_bin) || die "clang-tidy was not found (set SLINT_CLANG_TIDY or put clang-tidy on PATH)"
-custom=
-if grep -q '^CustomChecks:' "$config"; then
-	"$tidy" --help 2>/dev/null | grep -q -- '--experimental-custom-checks' \
-		|| die "$tidy is too old for $config: its CustomChecks need clang-tidy 21 or later"
-	custom=--experimental-custom-checks
+if [ "$mode" != --hook ]; then
+	setup_tools
 fi
 
 case "$mode" in
