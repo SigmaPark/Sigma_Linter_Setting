@@ -122,7 +122,9 @@ list_sources() {
 	for a in "$@"; do
 		if [ -d "$a" ]; then
 			find "$a" -type f -not -path '*/.git/*' -not -path '*/build/*' | while IFS= read -r f; do
-				is_source "$f" && abs_path "$f"
+				if is_source "$f"; then
+					abs_path "$f"
+				fi
 			done
 		elif [ -f "$a" ]; then
 			abs_path "$a"
