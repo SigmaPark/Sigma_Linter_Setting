@@ -16,6 +16,7 @@ usage: slint [-c <config>] [-p <build-dir>] <file|dir>...      whole files
        slint [-c <config>] [-p <build-dir>] --commit <rev>      lines changed by one commit
        slint [-c <config>] [-p <build-dir>] --staged            lines staged for the next commit
        slint --hook                                            Claude Code PostToolUse hook (event on stdin)
+       slint --which                                           print the tools and configuration in use
 
 exit: 0 no rule violated, 1 rule violated, 2 could not check
 EOF
@@ -332,6 +333,22 @@ EOF
 	exit 0
 }
 
+run_which() {
+	echo "config          $config"
+	echo "clang-tidy      $tidy"
+	"$tidy" --version | sed -n 's/.*LLVM version \(.*\)/                version \1/p' | head -n 1
+	if c=$(diff_script); then
+		echo "clang-tidy-diff $c"
+	else
+		echo "clang-tidy-diff (not found: --diff, --commit and --staged are unavailable)"
+	fi
+	if p=$(python_bin); then
+		echo "python          $p"
+	else
+		echo "python          (not found: --hook and the diff modes are unavailable)"
+	fi
+}
+
 while [ $# -gt 0 ]; do
 	case "$1" in
 		-c|--config)
@@ -344,7 +361,7 @@ while [ $# -gt 0 ]; do
 			build=$2
 			shift
 			;;
-		--diff|--staged|--commit|--hook)
+		--diff|--staged|--commit|--hook|--which)
 			mode=$1
 			shift
 			break
@@ -382,4 +399,5 @@ case "$mode" in
 		run_diff "$1^" "$1"
 		;;
 	--hook) run_hook ;;
+	--which) run_which ;;
 esac
