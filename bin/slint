@@ -104,8 +104,95 @@ find_db() {
 	newest_db_under "$root"
 }
 
+cuda_db() {
+	"$py" - "$1" "$2" <<'EOF'
+import json, os, re, shlex, sys
+src, dst = sys.argv[1], sys.argv[2]
+with open(os.path.join(src, "compile_commands.json")) as f:
+    entries = json.load(f)
+sources = (".cu", ".cuh", ".c", ".cc", ".cpp", ".cxx", ".c++")
+valued = {"-o", "-I", "-isystem", "-D", "-U", "-include", "-x", "-ccbin", "--compiler-bindir",
+          "-arch", "--gpu-architecture", "-code", "--gpu-code", "-gencode", "--generate-code",
+          "-Xcompiler", "--compiler-options", "-Xptxas", "--ptxas-options", "-Xlinker",
+          "--linker-options", "-Xcudafe", "-Xnvlink", "--nvlink-options", "-Xarchive",
+          "--archive-options", "--options-file", "-optf", "-MF", "-MT", "-MQ", "-maxrregcount",
+          "--maxrregcount", "-t", "--threads", "-std", "--std", "-rdc", "--relocatable-device-code",
+          "--diag-suppress", "-diag-suppress", "--diag-error", "-diag-error", "--diag-warn",
+          "-diag-warn", "-Werror", "--Werror", "-forward-unknown-opts"}
+def host_flag(a):
+    if a.startswith(("-forward-", "-fmad", "-ftz")):
+        return False
+    return a.startswith(("-I", "-D", "-U", "-std=", "-f", "-W", "-O", "-m", "-g", "-pthread"))
+def archs(text):
+    return ["sm_" + n for n in re.findall(r"(?:sm|compute)_(\d+)", text)]
+def translate(argv):
+    out, arch, src_file = [], [], None
+    nvcc = argv[0]
+    i = 1
+    while i < len(argv):
+        a = argv[i]
+        name, eq, val = a.partition("=") if a.startswith("--") or a.split("=")[0] in valued else (a, "", "")
+        if not eq and name in valued and i + 1 < len(argv):
+            val = argv[i + 1]
+            i += 1
+        i += 1
+        if name in ("-I", "-isystem", "-D", "-U", "-include") and (eq or val):
+            out += [name, val]
+        elif name in ("-std", "--std"):
+            out.append("-std=" + val)
+        elif name == "-x":
+            out += ["-x", "cuda" if val == "cu" else val]
+        elif name in ("-arch", "--gpu-architecture", "-code", "--gpu-code", "-gencode", "--generate-code"):
+            arch += archs(val)
+        elif name in ("-Xcompiler", "--compiler-options"):
+            out += [h for h in val.split(",") if h and host_flag(h)]
+        elif name in valued:
+            pass
+        elif a.startswith("-"):
+            if not a.startswith("--") and (a == "-c" or host_flag(a)) and not a.startswith(("-MD", "-MM", "-MF", "-MT")):
+                out.append(a)
+        elif a.endswith(sources):
+            src_file = a
+    args = ["clang++"] + out + ["--cuda-host-only", "-Wno-unknown-cuda-version"]
+    seen = []
+    for g in arch or ["sm_75"]:
+        if g not in seen:
+            seen.append(g)
+    args += ["--cuda-gpu-arch=" + g for g in seen]
+    real = os.path.realpath(nvcc) if os.path.isabs(nvcc) else ""
+    if real and os.path.isfile(real):
+        args.append("--cuda-path=" + os.path.dirname(os.path.dirname(real)))
+    if src_file:
+        args.append(src_file)
+    return args
+result = []
+for e in entries:
+    argv = e.get("arguments") or shlex.split(e.get("command", ""))
+    if argv and os.path.basename(argv[0]).lower() in ("nvcc", "nvcc.exe"):
+        e = dict(e)
+        e.pop("command", None)
+        e["arguments"] = translate(argv)
+    result.append(e)
+os.makedirs(dst, exist_ok=True)
+with open(os.path.join(dst, "compile_commands.json"), "w") as f:
+    json.dump(result, f, indent=1)
+EOF
+}
+
+usable_db() {
+	grep -Eq '(^|[/\\" ])nvcc(\.exe)?[" ]' "$1/compile_commands.json" || { printf '%s\n' "$1"; return; }
+	py=${py:-$(python_bin)} || return 1
+	key=$(printf '%s' "$1" | cksum | cut -d' ' -f1)
+	dst=${XDG_CACHE_HOME:-$HOME/.cache}/slint/$key
+	if ! [ "$dst/compile_commands.json" -nt "$1/compile_commands.json" ]; then
+		cuda_db "$1" "$dst" || return 1
+	fi
+	printf '%s\n' "$dst"
+}
+
 tidy_one() {
-	"$tidy" --quiet $custom --config-file="$config" --header-filter='^$' ${3:+--line-filter="$3"} -p "$2" "$1" 2>&1 \
+	db=$(usable_db "$2") || { echo "Error while processing $1: could not translate the nvcc compile database (Python needed)"; return 0; }
+	"$tidy" --quiet $custom --config-file="$config" --header-filter='^$' ${3:+--line-filter="$3"} -p "$db" "$1" 2>&1 \
 		| grep -Ev '^[0-9]+ (warning|error)s? (and [0-9]+ (warning|error)s? )?generated\.$' \
 		|| true
 }
