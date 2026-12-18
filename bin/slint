@@ -1,0 +1,181 @@
+#!/bin/sh
+set -eu
+
+self=$(readlink -f "$0" 2>/dev/null || printf '%s\n' "$0")
+repo=$(cd "$(dirname "$self")/.." && pwd -P)
+config=$repo/.clang-tidy
+build=${SLINT_BUILD_DIR:-}
+exts='c cc cpp cxx c++ h hh hpp hxx h++ ipp inl tpp cu cuh'
+
+usage() {
+	cat <<EOF
+usage: slint [-c <config>] [-p <build-dir>] <file|dir>...
+
+exit: 0 no rule violated, 1 rule violated, 2 could not check
+EOF
+}
+
+die() {
+	echo "slint: $*" >&2
+	exit 2
+}
+
+tidy_bin() {
+	if [ -n "${SLINT_CLANG_TIDY:-}" ]; then
+		printf '%s\n' "$SLINT_CLANG_TIDY"
+		return
+	fi
+	if command -v clang-tidy >/dev/null 2>&1; then
+		command -v clang-tidy
+		return
+	fi
+	n=40
+	while [ "$n" -ge 10 ]; do
+		if command -v "clang-tidy-$n" >/dev/null 2>&1; then
+			command -v "clang-tidy-$n"
+			return
+		fi
+		n=$((n - 1))
+	done
+	return 1
+}
+
+is_source() {
+	case "$1" in
+		*.*) ;;
+		*) return 1 ;;
+	esac
+	ext=${1##*.}
+	for e in $exts; do
+		[ "$ext" = "$e" ] && return 0
+	done
+	return 1
+}
+
+abs_path() {
+	(cd "$(dirname "$1")" && printf '%s/%s\n' "$(pwd -P)" "$(basename "$1")")
+}
+
+project_root() {
+	git -C "$1" rev-parse --show-toplevel 2>/dev/null || printf '%s\n' "$1"
+}
+
+newest_db_under() {
+	find "$1" -maxdepth 4 -name compile_commands.json -not -path '*/.git/*' 2>/dev/null | {
+		newest=
+		while IFS= read -r f; do
+			if [ -z "$newest" ] || [ "$f" -nt "$newest" ]; then
+				newest=$f
+			fi
+		done
+		[ -n "$newest" ] && dirname "$newest"
+	}
+}
+
+find_db() {
+	if [ -n "$build" ]; then
+		[ -f "$build/compile_commands.json" ] || return 1
+		printf '%s\n' "$build"
+		return
+	fi
+	root=$(project_root "$1")
+	d=$1
+	while :; do
+		if [ -f "$d/compile_commands.json" ]; then
+			printf '%s\n' "$d"
+			return
+		fi
+		if [ "$d" = "$root" ] || [ "$d" = / ]; then
+			break
+		fi
+		d=$(dirname "$d")
+	done
+	newest_db_under "$root"
+}
+
+tidy_one() {
+	"$tidy" --quiet --config-file="$config" --header-filter='^$' -p "$2" "$1" 2>&1 \
+		| grep -Ev '^[0-9]+ (warning|error)s? (and [0-9]+ (warning|error)s? )?generated\.$' \
+		|| true
+}
+
+count() {
+	grep -Ec "$1" "$2" || true
+}
+
+rule_re=',-warnings-as-errors\]$'
+indicator_re=': warning: .* \[[^]]+\]$'
+broken_re='\[clang-diagnostic-error\]$|^Error while processing '
+
+list_sources() {
+	for a in "$@"; do
+		if [ -d "$a" ]; then
+			find "$a" -type f -not -path '*/.git/*' -not -path '*/build/*' | while IFS= read -r f; do
+				is_source "$f" && abs_path "$f"
+			done
+		elif [ -f "$a" ]; then
+			abs_path "$a"
+		else
+			echo "slint: no such file: $a" >&2
+		fi
+	done
+}
+
+run_files() {
+	[ $# -gt 0 ] || { usage >&2; exit 2; }
+	list=$(mktemp)
+	out=$(mktemp)
+	trap 'rm -f "$list" "$out"' EXIT
+	list_sources "$@" > "$list"
+	[ -s "$list" ] || die "no C/C++ sources to check"
+	files=0
+	unchecked=0
+	while IFS= read -r f; do
+		if ! db=$(find_db "$(dirname "$f")") || [ -z "$db" ]; then
+			echo "slint: no compile_commands.json for $f (configure with CMAKE_EXPORT_COMPILE_COMMANDS=ON or pass -p)" >&2
+			unchecked=$((unchecked + 1))
+			continue
+		fi
+		tidy_one "$f" "$db" | tee -a "$out"
+		files=$((files + 1))
+	done < "$list"
+	rules=$(count "$rule_re" "$out")
+	indicators=$(count "$indicator_re" "$out")
+	broken=$(count "$broken_re" "$out")
+	echo "slint: $rules rule violation(s), $indicators indicator warning(s) in $files file(s)"
+	if [ "$broken" -gt 0 ] || [ "$unchecked" -gt 0 ]; then
+		echo "slint: $broken compile error(s), $unchecked file(s) without a compile database; those were not fully checked" >&2
+	fi
+	if [ "$rules" -gt 0 ]; then
+		exit 1
+	fi
+	if [ "$broken" -gt 0 ] || [ "$unchecked" -gt 0 ]; then
+		exit 2
+	fi
+	exit 0
+}
+
+while [ $# -gt 0 ]; do
+	case "$1" in
+		-c|--config)
+			[ $# -ge 2 ] || { usage >&2; exit 2; }
+			config=$2
+			shift
+			;;
+		-p|--build)
+			[ $# -ge 2 ] || { usage >&2; exit 2; }
+			build=$2
+			shift
+			;;
+		-h|--help) usage; exit 0 ;;
+		--) shift; break ;;
+		-*) echo "slint: unknown option: $1" >&2; usage >&2; exit 2 ;;
+		*) break ;;
+	esac
+	shift
+done
+
+[ -f "$config" ] || die "no configuration at $config"
+tidy=$(tidy_bin) || die "clang-tidy was not found (set SLINT_CLANG_TIDY or put clang-tidy on PATH)"
+
+run_files "$@"
