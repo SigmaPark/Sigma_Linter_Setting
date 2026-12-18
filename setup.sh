@@ -11,6 +11,7 @@ warns=0
 usage() {
 	cat <<EOF
 usage: sh setup.sh [install]             put slint on PATH
+       sh setup.sh claude                register the skill and the review agent with Claude Code
        sh setup.sh project <dir>         turn on the agent hook in the C++ project at <dir>
        sh setup.sh unproject <dir>       turn the agent hook off again
        sh setup.sh doctor [<dir>]        check only, change nothing (and the hook in <dir>)
@@ -102,7 +103,40 @@ do_install() {
 	echo "[tools]"
 	"$repo/bin/slint" --which | sed 's/^/  /' || fail "slint cannot run here (see the message above)"
 	echo
-	echo "Next: sh setup.sh project <dir> in each C++ project, then: sh setup.sh doctor <dir>"
+	echo "Next: sh setup.sh claude, then sh setup.sh project <dir> in each C++ project"
+}
+
+claude_home() {
+	printf '%s\n' "$HOME/.claude"
+}
+
+skill_src() {
+	printf '%s\n' "$repo/claude/skills/sigma-lint"
+}
+
+agent_src() {
+	printf '%s\n' "$repo/claude/agents/sigma-lint-reviewer.md"
+}
+
+do_claude() {
+	[ $# -eq 0 ] || { usage >&2; exit 2; }
+	home=$(claude_home)
+	echo "[claude] $home"
+	link_one "$(skill_src)" "$home/skills/sigma-lint"
+	link_one "$(agent_src)" "$home/agents/sigma-lint-reviewer.md"
+}
+
+check_claude() {
+	home=$(claude_home)
+	echo "[claude]"
+	for pair in "$(skill_src)|$home/skills/sigma-lint" "$(agent_src)|$home/agents/sigma-lint-reviewer.md"; do
+		src=${pair%%|*}
+		dst=${pair#*|}
+		case "$(link_state "$src" "$dst")" in
+			linked|copy) ok "$dst" ;;
+			*) warn "$dst not registered (run: sh setup.sh claude)" ;;
+		esac
+	done
 }
 
 project_dir() {
@@ -224,6 +258,7 @@ do_doctor() {
 	else
 		fail "$out"
 	fi
+	check_claude
 	if [ $# -eq 1 ]; then
 		dir=$(project_dir "$1")
 		echo "[project] $dir"
@@ -238,6 +273,7 @@ cmd=${1:-install}
 [ $# -eq 0 ] || shift
 case "$cmd" in
 	install) do_install "$@" ;;
+	claude) do_claude "$@" ;;
 	project) do_project "$@" ;;
 	unproject) do_unproject "$@" ;;
 	doctor) do_doctor "$@" ;;
