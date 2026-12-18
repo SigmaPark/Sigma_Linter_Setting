@@ -15,6 +15,8 @@ usage: slint [-c <config>] [-p <build-dir>] <file|dir>...      whole files
        slint [-c <config>] [-p <build-dir>] --diff <a>..<b>     lines changed between two revisions
        slint [-c <config>] [-p <build-dir>] --commit <rev>      lines changed by one commit
        slint [-c <config>] [-p <build-dir>] --staged            lines staged for the next commit
+       slint [-c <config>] [-p <build-dir>] --branch [<name>]   lines changed by the commits of a branch
+                                                               (SWGC: from the commit it grew from to its tip)
        slint --hook                                            Claude Code PostToolUse hook (event on stdin)
        slint --which                                           print the tools and configuration in use
 
@@ -232,6 +234,28 @@ run_diff() {
 	report "$out" "the changed lines of $files file(s)" "$unchecked"
 }
 
+branch_base() {
+	first=$(git rev-list --reverse "$1" --not --exclude="$1" --branches | head -n 1)
+	[ -n "$first" ] || die "branch $1 has no commits that other local branches lack"
+	if git rev-parse -q --verify "$first^" >/dev/null; then
+		git rev-parse "$first^"
+	else
+		git hash-object -t tree /dev/null
+	fi
+}
+
+run_branch() {
+	current=$(git symbolic-ref -q --short HEAD) || die "HEAD is detached; name the branch and check it out"
+	b=${1:-$current}
+	[ "$b" = "$current" ] || die "slint analyses the working tree: check out $b first"
+	base=$(branch_base "$b")
+	if [ -n "$(git status --porcelain --untracked-files=no)" ]; then
+		echo "slint: the working tree has uncommitted changes; they are checked together with $b" >&2
+	fi
+	echo "slint: $b since $(git rev-parse --short "$base")"
+	run_diff "$base"
+}
+
 hook_fields() {
 	"$py" -c '
 import json, sys
@@ -362,7 +386,7 @@ while [ $# -gt 0 ]; do
 			build=$2
 			shift
 			;;
-		--diff|--staged|--commit|--hook|--which)
+		--diff|--staged|--commit|--branch|--hook|--which)
 			mode=$1
 			shift
 			break
@@ -404,6 +428,10 @@ case "$mode" in
 	--commit)
 		[ $# -eq 1 ] || { usage >&2; exit 2; }
 		run_diff "$1^" "$1"
+		;;
+	--branch)
+		[ $# -le 1 ] || { usage >&2; exit 2; }
+		run_branch "$@"
 		;;
 	--hook) run_hook ;;
 	--which) run_which ;;
