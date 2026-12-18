@@ -1,7 +1,7 @@
 # Sigma Linter Setting
 
-One clang-tidy configuration for every C++ project, and the tools to hold code to it: a runner
-for people, a hook for AI agents, and a skill and review agent for Claude Code.
+One clang-tidy configuration for every C++ and CUDA project, and the tools to hold code to it: a
+runner for people, a hook for AI agents, and a skill and review agent for Claude Code.
 
 ## Setup
 
@@ -14,24 +14,28 @@ sh setup.sh project <dir>      # turn on the agent hook in a C++ project
 sh setup.sh doctor <dir>       # check; exit code 0 means everything is in place
 ```
 
-Requirements: clang-tidy (any name `clang-tidy` or `clang-tidy-NN`), Python for the hook and the
-diff modes, and a `compile_commands.json` in the project (CMake:
-`-DCMAKE_EXPORT_COMPILE_COMMANDS=ON`).
+Requirements: clang-tidy 21 or later (any name `clang-tidy` or `clang-tidy-NN`), Python, and a
+`compile_commands.json` in the project (CMake: `-DCMAKE_EXPORT_COMPILE_COMMANDS=ON`). CUDA files
+also need a CUDA toolkit on the device; a database written for nvcc is translated for clang.
 
-## Two tiers
+## The rules
 
-`.clang-tidy` is the only configuration. Every check in it belongs to one of two tiers:
+`.clang-tidy` is the only configuration; slint passes it with `--config-file`, so a `.clang-tidy`
+inside a project is never read. Every check in it is a rule:
 
-| Tier | In `.clang-tidy` | Effect |
-|---|---|---|
-| Rule | `Checks` and `WarningsAsErrors` | slint exits 1; the hook blocks the agent until it is fixed |
-| Indicator | `Checks` only | reported, never blocks |
+1. No access to a variable after `std::move`.
+2. No dangling reference to an object whose lifetime has ended.
+3. No size computed by `sizeof` on a pointer.
+4. `override` is mandatory.
+5. No read of an uninitialized value (a variable written on every path before its first read is
+   initialized).
+6. Private and protected functions, variables, type aliases and type names start with `_`.
+7. Class, struct, union and enum names start with an upper-case letter after any leading `_`.
+8. Macros use only capitals, digits and `_`.
 
-A rule is something that can be satisfied as often as the code allows without making the code
-worse, so the cheapest way to satisfy it is also the right one. Anything that needs judgement is
-an indicator: it informs a person, and it is not a target for an agent.
-
-slint passes this file with `--config-file`; a `.clang-tidy` inside a project is never read.
+A rule is something that can be satisfied as often as the code allows without making it worse, so
+the cheapest way to satisfy it is also the right one. Checks that need judgement would be
+indicators (in `Checks`, not in `WarningsAsErrors`): reported, never enforced. There are none yet.
 
 ## slint
 
@@ -40,6 +44,7 @@ slint <file|dir>...        # whole files
 slint --diff [<rev>]       # lines changed since <rev> (default HEAD)
 slint --diff <a>..<b>      # lines changed between two revisions
 slint --commit <rev>       # lines changed by one commit
+slint --branch [<name>]    # lines changed by a branch's own commits (an SWGC branch as a whole)
 slint --staged             # lines staged for the next commit
 slint --which              # tools and configuration in use
 ```
@@ -53,13 +58,15 @@ agent edits a C/C++/CUDA file:
 
 - only the lines changed since HEAD are judged (a new file is judged whole);
 - rule violations go back to the agent, which must fix them;
-- indicator warnings are passed along as one line and do not block;
-- adding `NOLINT` is blocked.
+- a violation that fails three checks in a row is given up and reported as 수정 실패;
+- a file that cannot be checked is reported as 검사 불가;
+- adding `NOLINT` is blocked unless the user approved it.
 
 `setup.sh unproject <dir>` removes the hook again.
 
 ## Reviews on request
 
-Ask Claude Code to have `sigma-lint-reviewer` review a scope, for example "review the last commit
-with sigma-lint-reviewer, fix mode". It runs slint, fixes rule violations or only reports them,
-and returns a fixed-format report. It never commits.
+Ask Claude Code to have `sigma-lint-reviewer` review a scope, for example "review swgc/foo with
+sigma-lint-reviewer, fix mode". It runs slint, fixes rule violations or only reports them, and
+returns a report that puts every place in 수정 완료, 수정 실패, 검사 불가 or 승인 대기. It never
+commits.
