@@ -15,19 +15,22 @@ usage: slint [-c <config>] [-p <build-dir>] <file|dir>...      whole files
        slint [-c <config>] [-p <build-dir>] --diff <a>..<b>     lines changed between two revisions
        slint [-c <config>] [-p <build-dir>] --commit <rev>      lines changed by one commit
        slint [-c <config>] [-p <build-dir>] --staged            lines staged for the next commit
+       slint --hook                                            Claude Code PostToolUse hook (event on stdin)
 
 exit: 0 no rule violated, 1 rule violated, 2 could not check
 EOF
 }
 
+die_status=2
+
 die() {
 	echo "slint: $*" >&2
-	exit 2
+	exit "$die_status"
 }
 
 tidy_bin() {
 	if [ -n "${SLINT_CLANG_TIDY:-}" ]; then
-		printf '%s\n' "$SLINT_CLANG_TIDY"
+		command -v "$SLINT_CLANG_TIDY"
 		return
 	fi
 	if command -v clang-tidy >/dev/null 2>&1; then
@@ -99,7 +102,7 @@ find_db() {
 }
 
 tidy_one() {
-	"$tidy" --quiet --config-file="$config" --header-filter='^$' -p "$2" "$1" 2>&1 \
+	"$tidy" --quiet --config-file="$config" --header-filter='^$' ${3:+--line-filter="$3"} -p "$2" "$1" 2>&1 \
 		| grep -Ev '^[0-9]+ (warning|error)s? (and [0-9]+ (warning|error)s? )?generated\.$' \
 		|| true
 }
@@ -220,6 +223,115 @@ run_diff() {
 	report "$out" "the changed lines" 0
 }
 
+hook_fields() {
+	"$py" -c '
+import json, sys
+d = json.load(sys.stdin)
+t = d.get("tool_input") or {}
+n = lambda s: (s or "").count("NOLINT")
+if "content" in t:
+    delta = "write"
+elif "edits" in t:
+    delta = str(sum(n(e.get("new_string")) - n(e.get("old_string")) for e in t["edits"]))
+else:
+    delta = str(n(t.get("new_string")) - n(t.get("old_string")))
+print(t.get("file_path") or "")
+print(delta)
+'
+}
+
+nolint_added_by_write() {
+	now=$(grep -o NOLINT "$1" 2>/dev/null | wc -l)
+	dir=$(dirname "$1")
+	before=0
+	if rel=$(git -C "$dir" ls-files --full-name --error-unmatch "$1" 2>/dev/null); then
+		before=$(git -C "$dir" show "HEAD:$rel" 2>/dev/null | grep -o NOLINT | wc -l)
+	fi
+	echo $((now - before))
+}
+
+hook_context() {
+	"$py" -c '
+import json, sys
+print(json.dumps({"hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": sys.argv[1]}}))
+' "$1"
+}
+
+rule_blocks() {
+	awk -v re="$rule_re" '
+		/^[^ ].*:[0-9]+:[0-9]+: (fatal error|error|warning|note): / { keep = ($0 ~ re) || (keep && / note: /) }
+		keep
+	' "$1"
+}
+
+indicator_tally() {
+	grep -E "$indicator_re" "$1" | sed 's/.*\[\([^]]*\)\]$/\1/' | sort | uniq -c \
+		| awk '{ printf "%s%s x%s", (NR > 1 ? ", " : ""), $2, $1 }'
+}
+
+changed_lines() {
+	dir=$(dirname "$1")
+	git -C "$dir" ls-files --error-unmatch "$1" >/dev/null 2>&1 || return 0
+	git -C "$dir" rev-parse --verify -q HEAD >/dev/null || return 0
+	git -C "$dir" diff -U0 --no-color --no-ext-diff HEAD -- "$1" | "$py" -c '
+import json, re, sys
+ranges = []
+for line in sys.stdin:
+    m = re.match(r"@@ -\S+ \+(\d+)(?:,(\d+))? @@", line)
+    if m:
+        start, count = int(m.group(1)), int(m.group(2) or "1")
+        if count:
+            ranges.append([start, start + count - 1])
+print(json.dumps([{"name": sys.argv[1], "lines": ranges or [[0, 0]]}]))
+' "$1"
+}
+
+run_hook() {
+	py=$(python_bin) || exit 0
+	fields=$(hook_fields) || exit 0
+	f=$(printf '%s\n' "$fields" | sed -n 1p)
+	delta=$(printf '%s\n' "$fields" | sed -n 2p)
+	[ -n "$f" ] && [ -f "$f" ] && is_source "$f" || exit 0
+	f=$(abs_path "$f")
+	if [ "$delta" = write ]; then
+		delta=$(nolint_added_by_write "$f")
+	fi
+	if [ "${delta:-0}" -gt 0 ]; then
+		cat >&2 <<EOF
+slint: NOLINT was added to $f.
+Silencing a check is not a fix. Remove the NOLINT, then either fix the code
+or leave it as it was and report the warning to the user.
+EOF
+		exit 2
+	fi
+	if ! db=$(find_db "$(dirname "$f")") || [ -z "$db" ]; then
+		hook_context "slint: $f was not checked: no compile_commands.json for this project."
+		exit 0
+	fi
+	lines=$(changed_lines "$f")
+	out=$(mktemp)
+	trap 'rm -f "$out"' EXIT
+	tidy_one "$f" "$db" "$lines" > "$out"
+	rules=$(count "$rule_re" "$out")
+	if [ "$rules" -gt 0 ]; then
+		{
+			echo "slint: $rules rule violation(s) in $f. Fix every one before going on."
+			echo "Do not add NOLINT and do not change the lint configuration; if a fix is impossible, say so to the user."
+			echo
+			rule_blocks "$out"
+		} >&2
+		exit 2
+	fi
+	if [ "$(count "$broken_re" "$out")" -gt 0 ]; then
+		hook_context "slint: $f was not fully checked: it does not compile yet."
+		exit 0
+	fi
+	if [ "$(count "$indicator_re" "$out")" -gt 0 ]; then
+		hook_context "slint: $f passes the rules. Indicator warnings (not blocking; mention them in your report): $(indicator_tally "$out")"
+	fi
+	exit 0
+}
+
 while [ $# -gt 0 ]; do
 	case "$1" in
 		-c|--config)
@@ -232,7 +344,7 @@ while [ $# -gt 0 ]; do
 			build=$2
 			shift
 			;;
-		--diff|--staged|--commit)
+		--diff|--staged|--commit|--hook)
 			mode=$1
 			shift
 			break
@@ -245,6 +357,9 @@ while [ $# -gt 0 ]; do
 	shift
 done
 
+if [ "$mode" = --hook ]; then
+	die_status=1
+fi
 [ -f "$config" ] || die "no configuration at $config"
 config=$(abs_path "$config")
 if [ -n "$build" ]; then
@@ -266,4 +381,5 @@ case "$mode" in
 		[ $# -eq 1 ] || { usage >&2; exit 2; }
 		run_diff "$1^" "$1"
 		;;
+	--hook) run_hook ;;
 esac
