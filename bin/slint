@@ -1,0 +1,603 @@
+#!/bin/sh
+set -eu
+
+self=$(readlink -f "$0" 2>/dev/null || printf '%s\n' "$0")
+repo=$(cd "$(dirname "$self")/.." && pwd -P)
+config=$repo/.clang-tidy
+build=${SLINT_BUILD_DIR:-}
+exts='c cc cpp cxx c++ h hh hpp hxx h++ ipp inl tpp cu cuh'
+mode=files
+
+usage() {
+	cat <<EOF
+usage: slint [-c <config>] [-p <build-dir>] <file|dir>...      whole files
+       slint [-c <config>] [-p <build-dir>] --diff [<rev>]      lines changed since <rev> (default HEAD)
+       slint [-c <config>] [-p <build-dir>] --diff <a>..<b>     lines changed between two revisions
+       slint [-c <config>] [-p <build-dir>] --commit <rev>      lines changed by one commit
+       slint [-c <config>] [-p <build-dir>] --staged            lines staged for the next commit
+       slint [-c <config>] [-p <build-dir>] --branch [<name>]   lines changed by the commits of a branch
+                                                               (SWGC: from the commit it grew from to its tip)
+       slint --hook                                            Claude Code PostToolUse hook (event on stdin)
+       slint --which                                           print the tools and configuration in use
+
+exit: 0 no rule violated, 1 rule violated, 2 could not check
+EOF
+}
+
+die() {
+	echo "slint: $*" >&2
+	exit 2
+}
+
+tidy_bin() {
+	if [ -n "${SLINT_CLANG_TIDY:-}" ]; then
+		command -v "$SLINT_CLANG_TIDY"
+		return
+	fi
+	if command -v clang-tidy >/dev/null 2>&1; then
+		command -v clang-tidy
+		return
+	fi
+	n=40
+	while [ "$n" -ge 10 ]; do
+		if command -v "clang-tidy-$n" >/dev/null 2>&1; then
+			command -v "clang-tidy-$n"
+			return
+		fi
+		n=$((n - 1))
+	done
+	return 1
+}
+
+is_source() {
+	case "$1" in
+		*.*) ;;
+		*) return 1 ;;
+	esac
+	ext=${1##*.}
+	for e in $exts; do
+		[ "$ext" = "$e" ] && return 0
+	done
+	return 1
+}
+
+abs_path() {
+	(cd "$(dirname "$1")" && printf '%s/%s\n' "$(pwd -P)" "$(basename "$1")")
+}
+
+project_root() {
+	git -C "$1" rev-parse --show-toplevel 2>/dev/null || printf '%s\n' "$1"
+}
+
+newest_db_under() {
+	find "$1" -maxdepth 4 -name compile_commands.json -not -path '*/.git/*' 2>/dev/null | {
+		newest=
+		while IFS= read -r f; do
+			if [ -z "$newest" ] || [ "$f" -nt "$newest" ]; then
+				newest=$f
+			fi
+		done
+		[ -n "$newest" ] && dirname "$newest"
+	}
+}
+
+find_db() {
+	if [ -n "$build" ]; then
+		[ -f "$build/compile_commands.json" ] || return 1
+		printf '%s\n' "$build"
+		return
+	fi
+	root=$(project_root "$1")
+	d=$1
+	while :; do
+		if [ -f "$d/compile_commands.json" ]; then
+			printf '%s\n' "$d"
+			return
+		fi
+		if [ "$d" = "$root" ] || [ "$d" = / ]; then
+			break
+		fi
+		d=$(dirname "$d")
+	done
+	newest_db_under "$root"
+}
+
+cuda_db() {
+	"$py" - "$1" "$2" <<'EOF'
+import json, os, re, shlex, sys
+src, dst = sys.argv[1], sys.argv[2]
+with open(os.path.join(src, "compile_commands.json")) as f:
+    entries = json.load(f)
+sources = (".cu", ".cuh", ".c", ".cc", ".cpp", ".cxx", ".c++")
+valued = {"-o", "-I", "-isystem", "-D", "-U", "-include", "-x", "-ccbin", "--compiler-bindir",
+          "-arch", "--gpu-architecture", "-code", "--gpu-code", "-gencode", "--generate-code",
+          "-Xcompiler", "--compiler-options", "-Xptxas", "--ptxas-options", "-Xlinker",
+          "--linker-options", "-Xcudafe", "-Xnvlink", "--nvlink-options", "-Xarchive",
+          "--archive-options", "--options-file", "-optf", "-MF", "-MT", "-MQ", "-maxrregcount",
+          "--maxrregcount", "-t", "--threads", "-std", "--std", "-rdc", "--relocatable-device-code",
+          "--diag-suppress", "-diag-suppress", "--diag-error", "-diag-error", "--diag-warn",
+          "-diag-warn", "-Werror", "--Werror", "-forward-unknown-opts"}
+def host_flag(a):
+    if a.startswith(("-forward-", "-fmad", "-ftz")):
+        return False
+    return a.startswith(("-I", "-D", "-U", "-std=", "-f", "-W", "-O", "-m", "-g", "-pthread"))
+def archs(text):
+    return ["sm_" + n for n in re.findall(r"(?:sm|compute)_(\d+)", text)]
+def translate(argv):
+    out, arch, src_file = [], [], None
+    nvcc = argv[0]
+    i = 1
+    while i < len(argv):
+        a = argv[i]
+        name, eq, val = a.partition("=") if a.startswith("--") or a.split("=")[0] in valued else (a, "", "")
+        if not eq and name in valued and i + 1 < len(argv):
+            val = argv[i + 1]
+            i += 1
+        i += 1
+        if name in ("-I", "-isystem", "-D", "-U", "-include") and (eq or val):
+            out += [name, val]
+        elif name in ("-std", "--std"):
+            out.append("-std=" + val)
+        elif name == "-x":
+            out += ["-x", "cuda" if val == "cu" else val]
+        elif name in ("-arch", "--gpu-architecture", "-code", "--gpu-code", "-gencode", "--generate-code"):
+            arch += archs(val)
+        elif name in ("-Xcompiler", "--compiler-options"):
+            out += [h for h in val.split(",") if h and host_flag(h)]
+        elif name in valued:
+            pass
+        elif a.startswith("-"):
+            if not a.startswith("--") and (a == "-c" or host_flag(a)) and not a.startswith(("-MD", "-MM", "-MF", "-MT")):
+                out.append(a)
+        elif a.endswith(sources):
+            src_file = a
+    args = ["clang++"] + out + ["--cuda-host-only", "-Wno-unknown-cuda-version"]
+    seen = []
+    for g in arch or ["sm_75"]:
+        if g not in seen:
+            seen.append(g)
+    args += ["--cuda-gpu-arch=" + g for g in seen]
+    real = os.path.realpath(nvcc) if os.path.isabs(nvcc) else ""
+    if real and os.path.isfile(real):
+        args.append("--cuda-path=" + os.path.dirname(os.path.dirname(real)))
+    if src_file:
+        args.append(src_file)
+    return args
+result = []
+for e in entries:
+    argv = e.get("arguments") or shlex.split(e.get("command", ""))
+    if argv and os.path.basename(argv[0]).lower() in ("nvcc", "nvcc.exe"):
+        e = dict(e)
+        e.pop("command", None)
+        e["arguments"] = translate(argv)
+    result.append(e)
+os.makedirs(dst, exist_ok=True)
+with open(os.path.join(dst, "compile_commands.json"), "w") as f:
+    json.dump(result, f, indent=1)
+EOF
+}
+
+usable_db() {
+	grep -Eq '(^|[/\\" ])nvcc(\.exe)?[" ]' "$1/compile_commands.json" || { printf '%s\n' "$1"; return; }
+	py=${py:-$(python_bin)} || return 1
+	key=$(printf '%s' "$1" | cksum | cut -d' ' -f1)
+	dst=${XDG_CACHE_HOME:-$HOME/.cache}/slint/$key
+	if ! [ "$dst/compile_commands.json" -nt "$1/compile_commands.json" ]; then
+		cuda_db "$1" "$dst" || return 1
+	fi
+	printf '%s\n' "$dst"
+}
+
+tidy_one() {
+	db=$(usable_db "$2") || { echo "Error while processing $1: could not translate the nvcc compile database (Python needed)"; return 0; }
+	"$tidy" --quiet $custom --config-file="$config" --header-filter='^$' ${3:+--line-filter="$3"} -p "$db" "$1" 2>&1 \
+		| grep -Ev '^[0-9]+ (warning|error)s? (and [0-9]+ (warning|error)s? )?generated\.$' \
+		|| true
+}
+
+count() {
+	grep -Ec "$1" "$2" || true
+}
+
+rule_re=',-warnings-as-errors\]$'
+indicator_re=': warning: .* \[[^]]+\]$'
+broken_re='\[clang-diagnostic-error\]$|^Error while processing '
+
+list_sources() {
+	for a in "$@"; do
+		if [ -d "$a" ]; then
+			find "$a" -type f -not -path '*/.git/*' -not -path '*/build/*' | while IFS= read -r f; do
+				if is_source "$f"; then
+					abs_path "$f"
+				fi
+			done
+		elif [ -f "$a" ]; then
+			abs_path "$a"
+		else
+			echo "slint: no such file: $a" >&2
+		fi
+	done
+}
+
+run_files() {
+	[ $# -gt 0 ] || { usage >&2; exit 2; }
+	list=$(mktemp)
+	out=$(mktemp)
+	trap 'rm -f "$list" "$out"' EXIT
+	list_sources "$@" > "$list"
+	[ -s "$list" ] || die "no C/C++ sources to check"
+	files=0
+	unchecked=0
+	while IFS= read -r f; do
+		if ! db=$(find_db "$(dirname "$f")") || [ -z "$db" ]; then
+			echo "slint: no compile_commands.json for $f (configure with CMAKE_EXPORT_COMPILE_COMMANDS=ON or pass -p)" >&2
+			unchecked=$((unchecked + 1))
+			continue
+		fi
+		tidy_one "$f" "$db" | tee -a "$out"
+		files=$((files + 1))
+	done < "$list"
+	report "$out" "$files file(s)" "$unchecked"
+}
+
+report() {
+	rules=$(count "$rule_re" "$1")
+	indicators=$(count "$indicator_re" "$1")
+	broken=$(count "$broken_re" "$1")
+	echo "slint: $rules rule violation(s), $indicators indicator warning(s) in $2"
+	if [ "$broken" -gt 0 ] || [ "$3" -gt 0 ]; then
+		echo "slint: $broken compile error(s), $3 file(s) without a compile database; those were not fully checked" >&2
+	fi
+	if [ "$rules" -gt 0 ]; then
+		exit 1
+	fi
+	if [ "$broken" -gt 0 ] || [ "$3" -gt 0 ]; then
+		exit 2
+	fi
+	exit 0
+}
+
+python_bin() {
+	for p in python3 python; do
+		if command -v "$p" >/dev/null 2>&1; then
+			command -v "$p"
+			return
+		fi
+	done
+	return 1
+}
+
+diff_filters() {
+	"$py" -c '
+import json, os, re, sys
+root = sys.argv[1]
+ranges = {}
+order = []
+name = None
+for line in sys.stdin:
+    if line.startswith("+++ "):
+        p = line[4:].rstrip("\n")
+        name = None if p == "/dev/null" else os.path.join(root, p[2:] if p.startswith("b/") else p)
+        if name and name not in ranges:
+            ranges[name] = []
+            order.append(name)
+        continue
+    m = re.match(r"@@ -\S+ \+(\d+)(?:,(\d+))? @@", line)
+    if m and name:
+        start, count = int(m.group(1)), int(m.group(2) or "1")
+        if count:
+            ranges[name].append([start, start + count - 1])
+for name in order:
+    if ranges[name]:
+        print(name + "\t" + json.dumps([{"name": name, "lines": ranges[name]}]))
+' "$1"
+}
+
+git_diff() {
+	git -c core.quotePath=false diff -U0 --no-color --no-ext-diff --diff-filter=d "$@"
+}
+
+run_diff() {
+	root=$(git rev-parse --show-toplevel 2>/dev/null) || die "not inside a git repository"
+	cd "$root"
+	py=$(python_bin) || die "python was not found; the diff modes need it"
+	pairs=$(mktemp)
+	out=$(mktemp)
+	trap 'rm -f "$pairs" "$out"' EXIT
+	git_diff "$@" | diff_filters "$root" > "$pairs"
+	tab=$(printf '\t')
+	files=0
+	unchecked=0
+	while IFS="$tab" read -r f filter; do
+		[ -f "$f" ] && is_source "$f" || continue
+		if ! db=$(find_db "$(dirname "$f")") || [ -z "$db" ]; then
+			echo "slint: no compile_commands.json for $f (configure with CMAKE_EXPORT_COMPILE_COMMANDS=ON or pass -p)" >&2
+			unchecked=$((unchecked + 1))
+			continue
+		fi
+		tidy_one "$f" "$db" "$filter" | tee -a "$out"
+		files=$((files + 1))
+	done < "$pairs"
+	report "$out" "the changed lines of $files file(s)" "$unchecked"
+}
+
+branch_base() {
+	first=$(git rev-list --reverse "$1" --not --exclude="$1" --branches | head -n 1)
+	[ -n "$first" ] || die "branch $1 has no commits that other local branches lack"
+	if git rev-parse -q --verify "$first^" >/dev/null; then
+		git rev-parse "$first^"
+	else
+		git hash-object -t tree /dev/null
+	fi
+}
+
+run_branch() {
+	current=$(git symbolic-ref -q --short HEAD) || die "HEAD is detached; name the branch and check it out"
+	b=${1:-$current}
+	[ "$b" = "$current" ] || die "slint analyses the working tree: check out $b first"
+	base=$(branch_base "$b")
+	if [ -n "$(git status --porcelain --untracked-files=no)" ]; then
+		echo "slint: the working tree has uncommitted changes; they are checked together with $b" >&2
+	fi
+	echo "slint: $b since $(git rev-parse --short "$base")"
+	run_diff "$base"
+}
+
+hook_fields() {
+	"$py" -c '
+import json, sys
+d = json.load(sys.stdin)
+t = d.get("tool_input") or {}
+n = lambda s: (s or "").count("NOLINT")
+if "content" in t:
+    delta = "write"
+elif "edits" in t:
+    delta = str(sum(n(e.get("new_string")) - n(e.get("old_string")) for e in t["edits"]))
+else:
+    delta = str(n(t.get("new_string")) - n(t.get("old_string")))
+print(t.get("file_path") or "")
+print(delta)
+print(d.get("session_id") or "")
+'
+}
+
+nolint_added_by_write() {
+	now=$(grep -o NOLINT "$1" 2>/dev/null | wc -l)
+	dir=$(dirname "$1")
+	before=0
+	if rel=$(git -C "$dir" ls-files --full-name --error-unmatch "$1" 2>/dev/null); then
+		before=$(git -C "$dir" show "HEAD:$rel" 2>/dev/null | grep -o NOLINT | wc -l)
+	fi
+	echo $((now - before))
+}
+
+json_escape() {
+	printf '%s' "$1" \
+		| sed 's/\\/\\\\/g; s/"/\\"/g; s/	/\\t/g' \
+		| awk '{ printf "%s%s", (NR > 1 ? "\\n" : ""), $0 }'
+}
+
+hook_context() {
+	printf '{"hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": "%s"}}\n' "$(json_escape "$1")"
+}
+
+rule_blocks() {
+	awk -v re="$rule_re" '
+		/^[^ ].*:[0-9]+:[0-9]+: (fatal error|error|warning|note): / { keep = ($0 ~ re) || (keep && / note: /) }
+		keep
+	' "$1"
+}
+
+kept_blocks() {
+	awk '
+		NR == FNR { k[$0] = 1; next }
+		/^[^ ].*:[0-9]+:[0-9]+: (fatal error|error|warning|note): / { keep = ($0 in k) || (keep && / note: /) }
+		keep
+	' "$1" "$2"
+}
+
+indicator_tally() {
+	grep -E "$indicator_re" "$1" | sed 's/.*\[\([^]]*\)\]$/\1/' | sort | uniq -c \
+		| awk '{ printf "%s%s x%s", (NR > 1 ? ", " : ""), $2, $1 }'
+}
+
+changed_lines() {
+	dir=$(dirname "$1")
+	git -C "$dir" ls-files --error-unmatch "$1" >/dev/null 2>&1 || return 0
+	git -C "$dir" rev-parse --verify -q HEAD >/dev/null || return 0
+	filter=$(cd "$dir" && git_diff HEAD -- "$1" | diff_filters "$(project_root "$dir")" | cut -f2-)
+	if [ -n "$filter" ]; then
+		printf '%s\n' "$filter"
+	else
+		printf '[{"name": "%s", "lines": [[0, 0]]}]\n' "$1"
+	fi
+}
+
+strikes() {
+	"$py" - "$1" "$2" "$3" "$rule_re" "${SLINT_STRIKES:-3}" <<'EOF'
+import json, os, re, sys
+state_path, target, out_path, rule_re, limit = sys.argv[1:6]
+try:
+    with open(state_path) as f:
+        state = json.load(f)
+except (OSError, ValueError):
+    state = {}
+before = state.get(target, {})
+now = {}
+verdicts = []
+with open(out_path, errors="replace") as f:
+    for line in f:
+        line = line.rstrip("\n")
+        if not re.search(rule_re, line):
+            continue
+        m = re.match(r"^.*?:\d+:\d+: (?:error|warning): (.*)$", line)
+        key = m.group(1) if m else line
+        now[key] = now.get(key) or before.get(key, 0) + 1
+        verdicts.append(("GIVEUP" if now[key] >= int(limit) else "BLOCK") + "\t" + line)
+if now:
+    state[target] = now
+else:
+    state.pop(target, None)
+os.makedirs(os.path.dirname(state_path), exist_ok=True)
+with open(state_path, "w") as f:
+    json.dump(state, f)
+print("\n".join(verdicts))
+EOF
+}
+
+unable() {
+	hook_context "slint: 검사 불가 (could not check) $1: $2. Report it to the user as 검사 불가."
+	exit 0
+}
+
+run_hook() {
+	input=$(cat)
+	py=$(python_bin) || py=
+	if [ -n "$py" ]; then
+		fields=$(printf '%s' "$input" | hook_fields) || fields=
+	else
+		fields=$(printf '%s' "$input" | sed -n 's/.*"file_path" *: *"\([^"]*\)".*/\1/p' | head -n 1)
+	fi
+	f=$(printf '%s\n' "$fields" | sed -n 1p)
+	delta=$(printf '%s\n' "$fields" | sed -n 2p)
+	session=$(printf '%s\n' "$fields" | sed -n 3p)
+	[ -n "$f" ] && [ -f "$f" ] && is_source "$f" || exit 0
+	f=$(abs_path "$f")
+	[ -n "$py" ] || unable "$f" "Python was not found"
+	if reason=$(setup_tools 2>&1); then
+		setup_tools
+	else
+		unable "$f" "${reason#slint: }"
+	fi
+	if [ "$delta" = write ]; then
+		delta=$(nolint_added_by_write "$f")
+	fi
+	if [ "${delta:-0}" -gt 0 ]; then
+		cat >&2 <<EOF
+slint: NOLINT was added to $f.
+NOLINT needs the user's approval before it is written. Unless the user has approved
+this very NOLINT, remove it and fix the code instead (report 수정 실패 if that fails).
+If the user did approve it, keep it and list it in your report.
+EOF
+		exit 2
+	fi
+	if ! db=$(find_db "$(dirname "$f")") || [ -z "$db" ]; then
+		unable "$f" "no compile_commands.json for this project"
+	fi
+	lines=$(changed_lines "$f")
+	out=$(mktemp)
+	keep=$(mktemp)
+	trap 'rm -f "$out" "$keep"' EXIT
+	tidy_one "$f" "$db" "$lines" > "$out"
+	if [ "$(count "$broken_re" "$out")" -gt 0 ] && [ "$(count "$rule_re" "$out")" -eq 0 ]; then
+		hook_context "slint: $f does not compile at the moment, so it was not checked. If it still does not compile when you finish, report it to the user as 검사 불가."
+		exit 0
+	fi
+	state=${XDG_CACHE_HOME:-$HOME/.cache}/slint/sessions/${session:-none}.json
+	verdicts=$(strikes "$state" "$f" "$out")
+	printf '%s\n' "$verdicts" | sed -n 's/^BLOCK	//p' > "$keep"
+	given=$(printf '%s\n' "$verdicts" | sed -n 's/^GIVEUP	//p')
+	if [ -s "$keep" ]; then
+		{
+			echo "slint: $(wc -l < "$keep" | tr -d ' ') rule violation(s) in $f. Fix every one before going on."
+			echo "Do not add NOLINT without the user's approval and do not change the lint configuration."
+			echo
+			kept_blocks "$keep" "$out"
+			if [ -n "$given" ]; then
+				echo
+				echo "These failed ${SLINT_STRIKES:-3} times for the same reason. Stop editing for them; report them to the user as 수정 실패:"
+				printf '%s\n' "$given"
+			fi
+		} >&2
+		exit 2
+	fi
+	if [ -n "$given" ]; then
+		hook_context "slint: these rule violations in $f failed ${SLINT_STRIKES:-3} times for the same reason. Stop editing for them; report them to the user as 수정 실패:
+$given"
+		exit 0
+	fi
+	if [ "$(count "$indicator_re" "$out")" -gt 0 ]; then
+		hook_context "slint: $f passes the rules. Indicator warnings (not blocking; mention them in your report): $(indicator_tally "$out")"
+	fi
+	exit 0
+}
+
+run_which() {
+	echo "config          $config"
+	echo "clang-tidy      $tidy"
+	"$tidy" --version | sed -n 's/.*LLVM version \(.*\)/                version \1/p' | head -n 1
+	if [ -n "$custom" ]; then
+		echo "custom checks   on"
+	fi
+	if p=$(python_bin); then
+		echo "python          $p"
+	else
+		echo "python          (not found: --hook and the diff modes are unavailable)"
+	fi
+}
+
+setup_tools() {
+	[ -f "$config" ] || die "no configuration at $config"
+	config=$(abs_path "$config")
+	if [ -n "$build" ]; then
+		build=$(cd "$build" 2>/dev/null && pwd -P) || die "no such build directory"
+	fi
+	tidy=$(tidy_bin) || die "clang-tidy was not found (set SLINT_CLANG_TIDY or put clang-tidy on PATH)"
+	custom=
+	if grep -q '^CustomChecks:' "$config"; then
+		"$tidy" --help 2>/dev/null | grep -q -- '--experimental-custom-checks' \
+			|| die "$tidy is too old for $config: its CustomChecks need clang-tidy 21 or later"
+		custom=--experimental-custom-checks
+	fi
+}
+
+while [ $# -gt 0 ]; do
+	case "$1" in
+		-c|--config)
+			[ $# -ge 2 ] || { usage >&2; exit 2; }
+			config=$2
+			shift
+			;;
+		-p|--build)
+			[ $# -ge 2 ] || { usage >&2; exit 2; }
+			build=$2
+			shift
+			;;
+		--diff|--staged|--commit|--branch|--hook|--which)
+			mode=$1
+			shift
+			break
+			;;
+		-h|--help) usage; exit 0 ;;
+		--) shift; break ;;
+		-*) echo "slint: unknown option: $1" >&2; usage >&2; exit 2 ;;
+		*) break ;;
+	esac
+	shift
+done
+
+if [ "$mode" != --hook ]; then
+	setup_tools
+fi
+
+case "$mode" in
+	files) run_files "$@" ;;
+	--staged)
+		[ $# -eq 0 ] || { usage >&2; exit 2; }
+		run_diff --cached
+		;;
+	--diff)
+		[ $# -le 1 ] || { usage >&2; exit 2; }
+		run_diff "${1:-HEAD}"
+		;;
+	--commit)
+		[ $# -eq 1 ] || { usage >&2; exit 2; }
+		run_diff "$1^" "$1"
+		;;
+	--branch)
+		[ $# -le 1 ] || { usage >&2; exit 2; }
+		run_branch "$@"
+		;;
+	--hook) run_hook ;;
+	--which) run_which ;;
+esac

@@ -1,0 +1,54 @@
+Checks: >-
+  -*,
+  bugprone-use-after-move,
+  bugprone-dangling-handle,
+  bugprone-return-const-ref-from-parameter,
+  clang-analyzer-core.StackAddressEscape,
+  clang-analyzer-cplusplus.InnerPointer,
+  clang-analyzer-cplusplus.NewDelete,
+  clang-diagnostic-dangling*,
+  clang-diagnostic-return-stack-address,
+  bugprone-sizeof-expression,
+  clang-diagnostic-sizeof-pointer-memaccess,
+  clang-diagnostic-sizeof-array-argument,
+  clang-diagnostic-sizeof-pointer-div,
+  modernize-use-override,
+  clang-analyzer-core.uninitialized.*,
+  clang-analyzer-core.UndefinedBinaryOperatorResult,
+  clang-diagnostic-uninitialized,
+  clang-diagnostic-sometimes-uninitialized,
+  readability-identifier-naming,
+  custom-nonpublic-prefix
+WarningsAsErrors: '*'
+ExtraArgsBefore:
+  - -Wdangling
+  - -Wdangling-gsl
+  - -Wreturn-stack-address
+  - -Wsizeof-pointer-memaccess
+  - -Wsizeof-array-argument
+  - -Wsizeof-pointer-div
+  - -Wuninitialized
+  - -Wsometimes-uninitialized
+CheckOptions:
+  readability-identifier-naming.PrivateMemberPrefix: '_'
+  readability-identifier-naming.ProtectedMemberPrefix: '_'
+  readability-identifier-naming.PrivateMethodPrefix: '_'
+  readability-identifier-naming.ProtectedMethodPrefix: '_'
+  readability-identifier-naming.ClassCase: Leading_upper_snake_case
+  readability-identifier-naming.ClassIgnoredRegexp: '^_*[A-Z].*'
+  readability-identifier-naming.StructCase: Leading_upper_snake_case
+  readability-identifier-naming.StructIgnoredRegexp: '^_*[A-Z].*'
+  readability-identifier-naming.UnionCase: Leading_upper_snake_case
+  readability-identifier-naming.UnionIgnoredRegexp: '^_*[A-Z].*'
+  readability-identifier-naming.EnumCase: Leading_upper_snake_case
+  readability-identifier-naming.EnumIgnoredRegexp: '^_*[A-Z].*'
+  readability-identifier-naming.MacroDefinitionCase: UPPER_CASE
+  readability-identifier-naming.MacroDefinitionIgnoredRegexp: '^[A-Z0-9_]+$'
+CustomChecks:
+  - Name: nonpublic-prefix
+    Query: |
+      match namedDecl(anyOf(tagDecl(), typedefNameDecl(), classTemplateDecl(), typeAliasTemplateDecl(), varDecl(hasParent(cxxRecordDecl()))), anyOf(isPrivate(), isProtected()), unless(isImplicit()), unless(matchesName("::_[^:]*$")), unless(hasParent(classTemplateDecl())), unless(hasParent(typeAliasTemplateDecl()))).bind("decl")
+    Diagnostic:
+      - BindName: decl
+        Message: "a private or protected type, alias or static data member must be named with a leading '_'"
+        Level: Warning
