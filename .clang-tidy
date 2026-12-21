@@ -19,7 +19,9 @@ Checks: >-
   clang-diagnostic-sometimes-uninitialized,
   readability-identifier-naming,
   custom-nonpublic-prefix,
-  misc-use-internal-linkage
+  misc-use-internal-linkage,
+  custom-local-outside-inner,
+  custom-stray-namespace-in-anonymous
 WarningsAsErrors: '*'
 ExtraArgsBefore:
   - -Wdangling
@@ -53,4 +55,18 @@ CustomChecks:
     Diagnostic:
       - BindName: decl
         Message: "a private or protected type, alias or static data member must be named with a leading '_'"
+        Level: Warning
+  - Name: local-outside-inner
+    Query: |
+      match namedDecl(anyOf(functionDecl(unless(isTemplateInstantiation())), varDecl(), tagDecl(), typedefNameDecl()), unless(isImplicit()), isExpansionInMainFile(), isExpansionInFileMatching("[.](cpp|cc|cxx|cu)$"), anyOf(hasDeclContext(namespaceDecl(isAnonymous())), allOf(typedefNameDecl(), hasDeclContext(anyOf(translationUnitDecl(), namespaceDecl())), unless(hasDeclContext(namespaceDecl(hasName("inner"), hasDeclContext(namespaceDecl(isAnonymous())))))))).bind("decl")
+    Diagnostic:
+      - BindName: decl
+        Message: "a file-local entity must be defined in 'namespace { namespace inner { ... } }'"
+        Level: Warning
+  - Name: stray-namespace-in-anonymous
+    Query: |
+      match namespaceDecl(isExpansionInMainFile(), isExpansionInFileMatching("[.](cpp|cc|cxx|cu)$"), hasDeclContext(namespaceDecl(isAnonymous())), unless(hasName("inner"))).bind("ns")
+    Diagnostic:
+      - BindName: ns
+        Message: "only 'inner' may sit directly in the anonymous namespace"
         Level: Warning
