@@ -18,7 +18,8 @@ Checks: >-
   clang-diagnostic-uninitialized,
   clang-diagnostic-sometimes-uninitialized,
   readability-identifier-naming,
-  custom-nonpublic-prefix
+  custom-nonpublic-prefix,
+  misc-use-internal-linkage
 WarningsAsErrors: '*'
 ExtraArgsBefore:
   - -Wdangling
@@ -30,6 +31,7 @@ ExtraArgsBefore:
   - -Wuninitialized
   - -Wsometimes-uninitialized
 CheckOptions:
+  misc-use-internal-linkage.FixMode: None
   readability-identifier-naming.PrivateMemberPrefix: '_'
   readability-identifier-naming.ProtectedMemberPrefix: '_'
   readability-identifier-naming.PrivateMethodPrefix: '_'
