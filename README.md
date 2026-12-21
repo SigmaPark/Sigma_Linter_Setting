@@ -32,6 +32,10 @@ inside a project is never read. Every check in it is a rule:
 6. Private and protected functions, variables, type aliases and type names start with `_`.
 7. Class, struct, union and enum names start with an upper-case letter after any leading `_`.
 8. Macros use only capitals, digits and `_`.
+9. In a source file (`.cpp`, `.cc`, `.cxx`, `.cu`), whatever no header declares is defined in
+   `namespace { namespace inner { ... } }` and used as `inner::Name`. Namespace-scope `static` is
+   left only to operators and ADL-found functions (`swap`, `begin`, `end`, ...) on a type declared
+   elsewhere, which must sit in that type's namespace.
 
 A rule is something that can be satisfied as often as the code allows without making it worse, so
 the cheapest way to satisfy it is also the right one. Checks that need judgement would be

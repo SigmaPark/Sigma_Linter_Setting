@@ -39,8 +39,19 @@ Every check in `.clang-tidy` is a rule: a violation makes slint exit 1 and makes
 | Private and protected functions, variables, type aliases and class/struct/union/enum names start with `_` | `readability-identifier-naming` (members, methods), `custom-nonpublic-prefix` (types, aliases, static data members) |
 | The first letter of a class/struct/union/enum name is upper case, after any leading `_` (`Foo`, `_Impl`, `Pointer_rs`) | `readability-identifier-naming` |
 | Macros use only capitals, digits and `_` | `readability-identifier-naming` |
+| In a source file (`.cpp`, `.cc`, `.cxx`, `.cu`), whatever no header declares (function, variable, class/struct/union/enum, type alias) is defined in `namespace { namespace inner { ... } }`, and nothing else sits directly in the anonymous namespace | `misc-use-internal-linkage`, `custom-local-outside-inner`, `custom-stray-namespace-in-anonymous` |
+| Namespace-scope `static` only for an operator or an ADL-found function (`swap`, `iter_swap`, `iter_move`, `begin`, `end` and their `c`/`r` forms, `size`, `ssize`, `empty`, `data`, `get`) on a type declared elsewhere | `custom-static-at-namespace-scope` |
 
 An override keeps its base name even when it is declared private.
+
+`misc-use-internal-linkage` says "can be made static or moved into an anonymous namespace". Do
+neither: move the entity into `namespace { namespace inner { ... } }` and call it as `inner::Name`.
+A definition may stay where it is if its declaration moves into `inner` and the definition is
+written as `inner::Name`. Keep `static` only for what the last rule allows: an operator or
+ADL-found function on a type from elsewhere, placed in that type's namespace (`namespace lib {
+static std::ostream& operator<<(std::ostream&, const Y&); }`). Moving such a function into `inner`
+breaks it: range-for cannot find `begin`/`end`, and `using std::swap; swap(a, b);` silently calls
+`std::swap`.
 
 Indicators, checks that only inform, would be in `Checks` but not in `WarningsAsErrors`. There
 are none now. The list is the user's decision: do not edit `.clang-tidy`.
