@@ -1,0 +1,158 @@
+#!/bin/sh
+set -eu
+
+build=
+filter=
+check=wuri-static-overload
+anon_type='hasDeclaration(namedDecl(isInAnonymousNamespace()))'
+
+usage() {
+	cat <<EOF
+usage: wuri-overload [-p <build-dir>] [--line-filter=<json>] <file>
+
+Reports every namespace-scope static function of a source file (.cpp, .cc, .cxx, .cu) that
+overloads neither an operator nor a function declared outside that file. A function that takes
+a type from the anonymous namespace is left to the clang-tidy check custom-static-at-namespace-scope.
+
+exit: 0 none found, 1 found, 2 could not check
+EOF
+}
+
+die() {
+	echo "wuri-overload: $*" >&2
+	exit 2
+}
+
+query_bin() {
+	if [ -n "${WURI_CLANG_QUERY:-}" ]; then
+		command -v "$WURI_CLANG_QUERY"
+		return
+	fi
+	if command -v clang-query >/dev/null 2>&1; then
+		command -v clang-query
+		return
+	fi
+	n=40
+	while [ "$n" -ge 10 ]; do
+		if command -v "clang-query-$n" >/dev/null 2>&1; then
+			command -v "clang-query-$n"
+			return
+		fi
+		n=$((n - 1))
+	done
+	return 1
+}
+
+query() {
+	"$q" ${build:+-p "$build"} "$file" "$@"
+}
+
+candidates() {
+	query -c 'set bind-root false' -c 'set output diag' -c 'enable output dump' -c "match functionDecl(
+		isStaticStorageClass(), unless(isImplicit()), unless(isTemplateInstantiation()),
+		unless(matchesName(\"::operator[^A-Za-z0-9_\\\"]\")),
+		unless(hasAnyParameter(anyOf(
+			hasType(qualType($anon_type)), hasType(references(qualType($anon_type))),
+			hasType(pointsTo(qualType($anon_type)))
+		))),
+		hasDeclContext(anyOf(translationUnitDecl(), namespaceDecl())),
+		isExpansionInMainFile(), isExpansionInFileMatching(\"[.](cpp|cc|cxx|cu)$\")
+	).bind(\"f\")" > "$out" 2> "$err"
+	broken
+	awk -v ranges="$ranges" '
+		BEGIN { n = split(ranges, r, " ") }
+		/: note: "f" binds here$/ {
+			loc = $0
+			sub(/: note: "f" binds here$/, "", loc)
+			next
+		}
+		/^FunctionDecl 0x/ && loc != "" {
+			k = split(substr($0, 1, index($0, " '\''") - 1), w, " ")
+			line = loc
+			sub(/:[0-9]+$/, "", line)
+			sub(/.*:/, "", line)
+			keep = (n == 0)
+			for (i = 1; i < n; i += 2) {
+				if (line + 0 >= r[i] + 0 && line + 0 <= r[i + 1] + 0) {
+					keep = 1
+				}
+			}
+			if (keep) {
+				print loc "\t" w[k]
+			}
+			loc = ""
+		}
+	' "$out"
+}
+
+outside_counts() {
+	set --
+	while IFS= read -r name; do
+		name=$(printf '%s' "$name" | sed 's/"/\\"/g')
+		set -- "$@" -c "match functionDecl(
+			hasName(\"$name\"), unless(cxxMethodDecl()), unless(isExpansionInMainFile())
+		)"
+	done < "$names"
+	query -c 'set output diag' "$@" > "$out" 2> "$err"
+	broken
+	grep -E '^[0-9]+ match(es)?\.$' "$out" | cut -d' ' -f1 | paste "$names" -
+}
+
+broken() {
+	if grep -Eq ': (fatal )?error: |^Error while processing' "$err"; then
+		cat "$err" >&2
+		die "$file does not compile, so it was not checked"
+	fi
+}
+
+while [ $# -gt 0 ]; do
+	case "$1" in
+		-p|--build)
+			[ $# -ge 2 ] || { usage >&2; exit 2; }
+			build=$2
+			shift
+			;;
+		--line-filter=*) filter=${1#--line-filter=} ;;
+		-h|--help) usage; exit 0 ;;
+		--) shift; break ;;
+		-*) echo "wuri-overload: unknown option: $1" >&2; usage >&2; exit 2 ;;
+		*) break ;;
+	esac
+	shift
+done
+
+[ $# -eq 1 ] || { usage >&2; exit 2; }
+file=$1
+case "$file" in
+	*.cpp|*.cc|*.cxx|*.cu) ;;
+	*) exit 0 ;;
+esac
+[ -f "$file" ] || die "no such file: $file"
+q=$(query_bin) || die "clang-query was not found (set WURI_CLANG_QUERY or put clang-query on PATH)"
+
+ranges=
+if [ -n "$filter" ]; then
+	ranges=$(printf '%s' "$filter" | sed 's/.*"lines"[^[]*//' | tr -c '0-9' ' ')
+fi
+
+out=$(mktemp)
+err=$(mktemp)
+found=$(mktemp)
+names=$(mktemp)
+trap 'rm -f "$out" "$err" "$found" "$names"' EXIT
+
+candidates > "$found"
+[ -s "$found" ] || exit 0
+cut -f2 "$found" | sort -u > "$names"
+lonely=$(outside_counts | awk -F '\t' '$2 == 0 { print $1 }')
+[ -n "$lonely" ] || exit 0
+
+tab=$(printf '\t')
+status=0
+while IFS="$tab" read -r loc name; do
+	if printf '%s\n' "$lonely" | grep -Fxq "$name"; then
+		echo "$loc: error: '$name' overloads neither an operator nor a function declared outside this file; namespace-scope 'static' is only for such overloads, so define it in 'namespace { namespace inner { ... } }' [$check,-warnings-as-errors]"
+		status=1
+	fi
+done < "$found"
+exit "$status"
