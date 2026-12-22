@@ -21,6 +21,7 @@ levels. `wuri` is `<repo>/bin/wuri`, usually also on PATH.
 |---|---|
 | `.clang-tidy` | The one configuration. wuri always passes it with `--config-file`, so a `.clang-tidy` inside the checked project is ignored. |
 | `bin/wuri` | The runner: files, diffs, branches, and the Claude Code hook. |
+| `bin/wuri-overload` | The overloading test of the last rule, run by wuri after clang-tidy on every file. It uses clang-query, because a clang-tidy custom check cannot compare names. |
 | `setup.sh` | Puts wuri on PATH, turns the hook on or off per project, checks the installation. |
 | `claude/skills/sigma-lint/` | This skill. |
 | `claude/agents/sigma-lint-reviewer.md` | The subagent that reviews a given scope with this skill. |
@@ -40,18 +41,19 @@ Every check in `.clang-tidy` is a rule: a violation makes wuri exit 1 and makes 
 | The first letter of a class/struct/union/enum name is upper case, after any leading `_` (`Foo`, `_Impl`, `Pointer_rs`) | `readability-identifier-naming` |
 | Macros use only capitals, digits and `_` | `readability-identifier-naming` |
 | In a source file (`.cpp`, `.cc`, `.cxx`, `.cu`), whatever no header declares (function, variable, class/struct/union/enum, type alias) is defined in `namespace { namespace inner { ... } }`, and nothing else sits directly in the anonymous namespace | `misc-use-internal-linkage`, `custom-local-outside-inner`, `custom-stray-namespace-in-anonymous` |
-| Namespace-scope `static` only for an operator or an ADL-found function (`swap`, `iter_swap`, `iter_move`, `begin`, `end` and their `c`/`r` forms, `size`, `ssize`, `empty`, `data`, `get`) on a type declared elsewhere | `custom-static-at-namespace-scope` |
+| Namespace-scope `static` only for a function that overloads an operator or a function declared outside the file, and that takes no type from the anonymous namespace. A literal operator (`operator""_km`) is not taken for an operator: it passes only if its name is declared outside the file | `custom-static-at-namespace-scope` (static variables, and static functions taking a type from the anonymous namespace), `wuri-static-overload` (from `bin/wuri-overload`: a static function whose name is neither an operator nor declared outside the file) |
 
 An override keeps its base name even when it is declared private.
 
 `misc-use-internal-linkage` says "can be made static or moved into an anonymous namespace". Do
 neither: move the entity into `namespace { namespace inner { ... } }` and call it as `inner::Name`.
 A definition may stay where it is if its declaration moves into `inner` and the definition is
-written as `inner::Name`. Keep `static` only for what the last rule allows: an operator or
-ADL-found function on a type from elsewhere, placed in that type's namespace (`namespace lib {
-static std::ostream& operator<<(std::ostream&, const Y&); }`). Moving such a function into `inner`
-breaks it: range-for cannot find `begin`/`end`, and `using std::swap; swap(a, b);` silently calls
-`std::swap`.
+written as `inner::Name`. Keep `static` only for what the last rule allows: an overload of an
+operator or of a function declared outside the file, on a type from elsewhere, placed in that
+type's namespace (`namespace lib { static std::ostream& operator<<(std::ostream&, const Y&); }`).
+Moving such a function into `inner` breaks it: range-for cannot find `begin`/`end`, and
+`using std::swap; swap(a, b);` silently calls `std::swap`. `wuri-static-overload` is not a
+clang-tidy check, so `NOLINT` does not reach it.
 
 Indicators, checks that only inform, would be in `Checks` but not in `WarningsAsErrors`. There
 are none now. The list is the user's decision: do not edit `.clang-tidy`.

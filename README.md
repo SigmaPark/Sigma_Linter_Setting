@@ -14,9 +14,10 @@ sh setup.sh project <dir>      # turn on the agent hook in a C++ project
 sh setup.sh doctor <dir>       # check; exit code 0 means everything is in place
 ```
 
-Requirements: clang-tidy 21 or later (any name `clang-tidy` or `clang-tidy-NN`), Python, and a
-`compile_commands.json` in the project (CMake: `-DCMAKE_EXPORT_COMPILE_COMMANDS=ON`). CUDA files
-also need a CUDA toolkit on the device; a database written for nvcc is translated for clang.
+Requirements: clang-tidy 21 or later (any name `clang-tidy` or `clang-tidy-NN`), the clang-query
+that comes with it, Python, and a `compile_commands.json` in the project (CMake:
+`-DCMAKE_EXPORT_COMPILE_COMMANDS=ON`). CUDA files also need a CUDA toolkit on the device; a
+database written for nvcc is translated for clang.
 
 ## The rules
 
@@ -34,8 +35,10 @@ inside a project is never read. Every check in it is a rule:
 8. Macros use only capitals, digits and `_`.
 9. In a source file (`.cpp`, `.cc`, `.cxx`, `.cu`), whatever no header declares is defined in
    `namespace { namespace inner { ... } }` and used as `inner::Name`. Namespace-scope `static` is
-   left only to operators and ADL-found functions (`swap`, `begin`, `end`, ...) on a type declared
-   elsewhere, which must sit in that type's namespace.
+   left only to a function that overloads an operator or a function declared outside the file
+   (`operator<<`, `swap`, `begin`, `to_string`, ...) on a type declared elsewhere, which must sit
+   in that type's namespace. clang-tidy cannot compare the names of two declarations, so
+   `bin/wuri-overload` checks the overloading with clang-query, and wuri runs it after clang-tidy.
 
 A rule is something that can be satisfied as often as the code allows without making it worse, so
 the cheapest way to satisfy it is also the right one. Checks that need judgement would be
