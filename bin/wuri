@@ -4,34 +4,34 @@ set -eu
 self=$(readlink -f "$0" 2>/dev/null || printf '%s\n' "$0")
 repo=$(cd "$(dirname "$self")/.." && pwd -P)
 config=$repo/.clang-tidy
-build=${SLINT_BUILD_DIR:-}
+build=${WURI_BUILD_DIR:-}
 exts='c cc cpp cxx c++ h hh hpp hxx h++ ipp inl tpp cu cuh'
 mode=files
 
 usage() {
 	cat <<EOF
-usage: slint [-c <config>] [-p <build-dir>] <file|dir>...      whole files
-       slint [-c <config>] [-p <build-dir>] --diff [<rev>]      lines changed since <rev> (default HEAD)
-       slint [-c <config>] [-p <build-dir>] --diff <a>..<b>     lines changed between two revisions
-       slint [-c <config>] [-p <build-dir>] --commit <rev>      lines changed by one commit
-       slint [-c <config>] [-p <build-dir>] --staged            lines staged for the next commit
-       slint [-c <config>] [-p <build-dir>] --branch [<name>]   lines changed by the commits of a branch
+usage: wuri [-c <config>] [-p <build-dir>] <file|dir>...      whole files
+       wuri [-c <config>] [-p <build-dir>] --diff [<rev>]      lines changed since <rev> (default HEAD)
+       wuri [-c <config>] [-p <build-dir>] --diff <a>..<b>     lines changed between two revisions
+       wuri [-c <config>] [-p <build-dir>] --commit <rev>      lines changed by one commit
+       wuri [-c <config>] [-p <build-dir>] --staged            lines staged for the next commit
+       wuri [-c <config>] [-p <build-dir>] --branch [<name>]   lines changed by the commits of a branch
                                                                (SWGC: from the commit it grew from to its tip)
-       slint --hook                                            Claude Code PostToolUse hook (event on stdin)
-       slint --which                                           print the tools and configuration in use
+       wuri --hook                                            Claude Code PostToolUse hook (event on stdin)
+       wuri --which                                           print the tools and configuration in use
 
 exit: 0 no rule violated, 1 rule violated, 2 could not check
 EOF
 }
 
 die() {
-	echo "slint: $*" >&2
+	echo "wuri: $*" >&2
 	exit 2
 }
 
 tidy_bin() {
-	if [ -n "${SLINT_CLANG_TIDY:-}" ]; then
-		command -v "$SLINT_CLANG_TIDY"
+	if [ -n "${WURI_CLANG_TIDY:-}" ]; then
+		command -v "$WURI_CLANG_TIDY"
 		return
 	fi
 	if command -v clang-tidy >/dev/null 2>&1; then
@@ -181,7 +181,7 @@ usable_db() {
 	grep -Eq '(^|[/\\" ])nvcc(\.exe)?[" ]' "$1/compile_commands.json" || { printf '%s\n' "$1"; return; }
 	py=${py:-$(python_bin)} || return 1
 	key=$(printf '%s' "$1" | cksum | cut -d' ' -f1)
-	dst=${XDG_CACHE_HOME:-$HOME/.cache}/slint/$key
+	dst=${XDG_CACHE_HOME:-$HOME/.cache}/wuri/$key
 	if ! [ "$dst/compile_commands.json" -nt "$1/compile_commands.json" ]; then
 		cuda_db "$1" "$dst" || return 1
 	fi
@@ -214,7 +214,7 @@ list_sources() {
 		elif [ -f "$a" ]; then
 			abs_path "$a"
 		else
-			echo "slint: no such file: $a" >&2
+			echo "wuri: no such file: $a" >&2
 		fi
 	done
 }
@@ -230,7 +230,7 @@ run_files() {
 	unchecked=0
 	while IFS= read -r f; do
 		if ! db=$(find_db "$(dirname "$f")") || [ -z "$db" ]; then
-			echo "slint: no compile_commands.json for $f (configure with CMAKE_EXPORT_COMPILE_COMMANDS=ON or pass -p)" >&2
+			echo "wuri: no compile_commands.json for $f (configure with CMAKE_EXPORT_COMPILE_COMMANDS=ON or pass -p)" >&2
 			unchecked=$((unchecked + 1))
 			continue
 		fi
@@ -244,9 +244,9 @@ report() {
 	rules=$(count "$rule_re" "$1")
 	indicators=$(count "$indicator_re" "$1")
 	broken=$(count "$broken_re" "$1")
-	echo "slint: $rules rule violation(s), $indicators indicator warning(s) in $2"
+	echo "wuri: $rules rule violation(s), $indicators indicator warning(s) in $2"
 	if [ "$broken" -gt 0 ] || [ "$3" -gt 0 ]; then
-		echo "slint: $broken compile error(s), $3 file(s) without a compile database; those were not fully checked" >&2
+		echo "wuri: $broken compile error(s), $3 file(s) without a compile database; those were not fully checked" >&2
 	fi
 	if [ "$rules" -gt 0 ]; then
 		exit 1
@@ -311,7 +311,7 @@ run_diff() {
 	while IFS="$tab" read -r f filter; do
 		[ -f "$f" ] && is_source "$f" || continue
 		if ! db=$(find_db "$(dirname "$f")") || [ -z "$db" ]; then
-			echo "slint: no compile_commands.json for $f (configure with CMAKE_EXPORT_COMPILE_COMMANDS=ON or pass -p)" >&2
+			echo "wuri: no compile_commands.json for $f (configure with CMAKE_EXPORT_COMPILE_COMMANDS=ON or pass -p)" >&2
 			unchecked=$((unchecked + 1))
 			continue
 		fi
@@ -334,12 +334,12 @@ branch_base() {
 run_branch() {
 	current=$(git symbolic-ref -q --short HEAD) || die "HEAD is detached; name the branch and check it out"
 	b=${1:-$current}
-	[ "$b" = "$current" ] || die "slint analyses the working tree: check out $b first"
+	[ "$b" = "$current" ] || die "wuri analyses the working tree: check out $b first"
 	base=$(branch_base "$b")
 	if [ -n "$(git status --porcelain --untracked-files=no)" ]; then
-		echo "slint: the working tree has uncommitted changes; they are checked together with $b" >&2
+		echo "wuri: the working tree has uncommitted changes; they are checked together with $b" >&2
 	fi
-	echo "slint: $b since $(git rev-parse --short "$base")"
+	echo "wuri: $b since $(git rev-parse --short "$base")"
 	run_diff "$base"
 }
 
@@ -414,7 +414,7 @@ changed_lines() {
 }
 
 strikes() {
-	"$py" - "$1" "$2" "$3" "$rule_re" "${SLINT_STRIKES:-3}" <<'EOF'
+	"$py" - "$1" "$2" "$3" "$rule_re" "${WURI_STRIKES:-3}" <<'EOF'
 import json, os, re, sys
 state_path, target, out_path, rule_re, limit = sys.argv[1:6]
 try:
@@ -446,7 +446,7 @@ EOF
 }
 
 unable() {
-	hook_context "slint: 검사 불가 (could not check) $1: $2. Report it to the user as 검사 불가."
+	hook_context "wuri: 검사 불가 (could not check) $1: $2. Report it to the user as 검사 불가."
 	exit 0
 }
 
@@ -467,14 +467,14 @@ run_hook() {
 	if reason=$(setup_tools 2>&1); then
 		setup_tools
 	else
-		unable "$f" "${reason#slint: }"
+		unable "$f" "${reason#wuri: }"
 	fi
 	if [ "$delta" = write ]; then
 		delta=$(nolint_added_by_write "$f")
 	fi
 	if [ "${delta:-0}" -gt 0 ]; then
 		cat >&2 <<EOF
-slint: NOLINT was added to $f.
+wuri: NOLINT was added to $f.
 NOLINT needs the user's approval before it is written. Unless the user has approved
 this very NOLINT, remove it and fix the code instead (report 수정 실패 if that fails).
 If the user did approve it, keep it and list it in your report.
@@ -490,34 +490,34 @@ EOF
 	trap 'rm -f "$out" "$keep"' EXIT
 	tidy_one "$f" "$db" "$lines" > "$out"
 	if [ "$(count "$broken_re" "$out")" -gt 0 ] && [ "$(count "$rule_re" "$out")" -eq 0 ]; then
-		hook_context "slint: $f does not compile at the moment, so it was not checked. If it still does not compile when you finish, report it to the user as 검사 불가."
+		hook_context "wuri: $f does not compile at the moment, so it was not checked. If it still does not compile when you finish, report it to the user as 검사 불가."
 		exit 0
 	fi
-	state=${XDG_CACHE_HOME:-$HOME/.cache}/slint/sessions/${session:-none}.json
+	state=${XDG_CACHE_HOME:-$HOME/.cache}/wuri/sessions/${session:-none}.json
 	verdicts=$(strikes "$state" "$f" "$out")
 	printf '%s\n' "$verdicts" | sed -n 's/^BLOCK	//p' > "$keep"
 	given=$(printf '%s\n' "$verdicts" | sed -n 's/^GIVEUP	//p')
 	if [ -s "$keep" ]; then
 		{
-			echo "slint: $(wc -l < "$keep" | tr -d ' ') rule violation(s) in $f. Fix every one before going on."
+			echo "wuri: $(wc -l < "$keep" | tr -d ' ') rule violation(s) in $f. Fix every one before going on."
 			echo "Do not add NOLINT without the user's approval and do not change the lint configuration."
 			echo
 			kept_blocks "$keep" "$out"
 			if [ -n "$given" ]; then
 				echo
-				echo "These failed ${SLINT_STRIKES:-3} times for the same reason. Stop editing for them; report them to the user as 수정 실패:"
+				echo "These failed ${WURI_STRIKES:-3} times for the same reason. Stop editing for them; report them to the user as 수정 실패:"
 				printf '%s\n' "$given"
 			fi
 		} >&2
 		exit 2
 	fi
 	if [ -n "$given" ]; then
-		hook_context "slint: these rule violations in $f failed ${SLINT_STRIKES:-3} times for the same reason. Stop editing for them; report them to the user as 수정 실패:
+		hook_context "wuri: these rule violations in $f failed ${WURI_STRIKES:-3} times for the same reason. Stop editing for them; report them to the user as 수정 실패:
 $given"
 		exit 0
 	fi
 	if [ "$(count "$indicator_re" "$out")" -gt 0 ]; then
-		hook_context "slint: $f passes the rules. Indicator warnings (not blocking; mention them in your report): $(indicator_tally "$out")"
+		hook_context "wuri: $f passes the rules. Indicator warnings (not blocking; mention them in your report): $(indicator_tally "$out")"
 	fi
 	exit 0
 }
@@ -542,7 +542,7 @@ setup_tools() {
 	if [ -n "$build" ]; then
 		build=$(cd "$build" 2>/dev/null && pwd -P) || die "no such build directory"
 	fi
-	tidy=$(tidy_bin) || die "clang-tidy was not found (set SLINT_CLANG_TIDY or put clang-tidy on PATH)"
+	tidy=$(tidy_bin) || die "clang-tidy was not found (set WURI_CLANG_TIDY or put clang-tidy on PATH)"
 	custom=
 	if grep -q '^CustomChecks:' "$config"; then
 		"$tidy" --help 2>/dev/null | grep -q -- '--experimental-custom-checks' \
@@ -570,7 +570,7 @@ while [ $# -gt 0 ]; do
 			;;
 		-h|--help) usage; exit 0 ;;
 		--) shift; break ;;
-		-*) echo "slint: unknown option: $1" >&2; usage >&2; exit 2 ;;
+		-*) echo "wuri: unknown option: $1" >&2; usage >&2; exit 2 ;;
 		*) break ;;
 	esac
 	shift
