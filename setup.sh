@@ -10,7 +10,7 @@ warns=0
 
 usage() {
 	cat <<EOF
-usage: sh setup.sh [install]             put slint on PATH
+usage: sh setup.sh [install]             put wuri on PATH
        sh setup.sh claude                register the skill and the review agent with Claude Code
        sh setup.sh project <dir>         turn on the agent hook in the C++ project at <dir>
        sh setup.sh unproject <dir>       turn the agent hook off again
@@ -89,19 +89,19 @@ bin_dir() {
 }
 
 hook_command() {
-	printf '"%s/bin/slint" --hook\n' "$repo"
+	printf '"%s/bin/wuri" --hook\n' "$repo"
 }
 
 do_install() {
 	[ $# -eq 0 ] || { usage >&2; exit 2; }
 	echo "[bin] $(bin_dir)"
-	link_one "$repo/bin/slint" "$(bin_dir)/slint"
+	link_one "$repo/bin/wuri" "$(bin_dir)/wuri"
 	case ":$PATH:" in
 		*":$(bin_dir):"*) ;;
-		*) warn "$(bin_dir) is not on PATH; add it to call slint by name" ;;
+		*) warn "$(bin_dir) is not on PATH; add it to call wuri by name" ;;
 	esac
 	echo "[tools]"
-	"$repo/bin/slint" --which | sed 's/^/  /' || fail "slint cannot run here (see the message above)"
+	"$repo/bin/wuri" --which | sed 's/^/  /' || fail "wuri cannot run here (see the message above)"
 	echo
 	echo "Next: sh setup.sh claude, then sh setup.sh project <dir> in each C++ project"
 }
@@ -163,7 +163,7 @@ if os.path.exists(path):
         data = json.loads(text)
 hooks = data.setdefault("hooks", {})
 groups = hooks.get("PostToolUse", [])
-mine = lambda h: h.get("type") == "command" and h.get("command", "").endswith('slint" --hook')
+mine = lambda h: h.get("type") == "command" and h.get("command", "").endswith('wuri" --hook')
 kept = []
 for g in groups:
     g["hooks"] = [h for h in g.get("hooks", []) if not mine(h)]
@@ -191,7 +191,7 @@ hook_state() {
 	[ -f "$f" ] || { echo missing; return; }
 	if grep -qF "$(hook_command | sed 's/"/\\"/g')" "$f"; then
 		echo current
-	elif grep -q 'slint\\" --hook' "$f"; then
+	elif grep -q 'wuri\\" --hook' "$f"; then
 		echo stale
 	else
 		echo missing
@@ -206,7 +206,7 @@ check_project() {
 	dir=$1
 	case "$(hook_state "$dir")" in
 		current) ok "hook in $(settings_of "$dir")" ;;
-		stale) fail "hook in $(settings_of "$dir") points at another slint (run: sh setup.sh project $dir)" ;;
+		stale) fail "hook in $(settings_of "$dir") points at another wuri (run: sh setup.sh project $dir)" ;;
 		missing) fail "no hook in $(settings_of "$dir") (run: sh setup.sh project $dir)" ;;
 	esac
 	if git -C "$dir" rev-parse --git-dir >/dev/null 2>&1; then
@@ -239,20 +239,20 @@ do_unproject() {
 	if [ -f "$(settings_of "$dir")" ]; then
 		edit_hook remove "$(settings_of "$dir")"
 	fi
-	printf '  removed %s\n' "the slint hook from $(settings_of "$dir")"
+	printf '  removed %s\n' "the wuri hook from $(settings_of "$dir")"
 }
 
 do_doctor() {
 	[ $# -le 1 ] || { usage >&2; exit 2; }
 	echo "[bin]"
-	check_link "$repo/bin/slint" "$(bin_dir)/slint"
-	if command -v slint >/dev/null 2>&1; then
-		ok "slint on PATH"
+	check_link "$repo/bin/wuri" "$(bin_dir)/wuri"
+	if command -v wuri >/dev/null 2>&1; then
+		ok "wuri on PATH"
 	else
-		warn "slint not on PATH"
+		warn "wuri not on PATH"
 	fi
 	echo "[tools]"
-	if out=$("$repo/bin/slint" --which 2>&1); then
+	if out=$("$repo/bin/wuri" --which 2>&1); then
 		printf '%s\n' "$out" | sed 's/^/  /'
 		printf '%s\n' "$out" | grep -q 'not found' && warn "some modes are unavailable (see above)"
 	else

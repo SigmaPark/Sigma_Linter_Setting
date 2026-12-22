@@ -18,7 +18,11 @@ Checks: >-
   clang-diagnostic-uninitialized,
   clang-diagnostic-sometimes-uninitialized,
   readability-identifier-naming,
-  custom-nonpublic-prefix
+  custom-nonpublic-prefix,
+  misc-use-internal-linkage,
+  custom-local-outside-inner,
+  custom-stray-namespace-in-anonymous,
+  custom-static-at-namespace-scope
 WarningsAsErrors: '*'
 ExtraArgsBefore:
   - -Wdangling
@@ -30,6 +34,7 @@ ExtraArgsBefore:
   - -Wuninitialized
   - -Wsometimes-uninitialized
 CheckOptions:
+  misc-use-internal-linkage.FixMode: None
   readability-identifier-naming.PrivateMemberPrefix: '_'
   readability-identifier-naming.ProtectedMemberPrefix: '_'
   readability-identifier-naming.PrivateMethodPrefix: '_'
@@ -51,4 +56,25 @@ CustomChecks:
     Diagnostic:
       - BindName: decl
         Message: "a private or protected type, alias or static data member must be named with a leading '_'"
+        Level: Warning
+  - Name: local-outside-inner
+    Query: |
+      match namedDecl(anyOf(functionDecl(unless(isTemplateInstantiation())), varDecl(), tagDecl(), typedefNameDecl()), unless(isImplicit()), isExpansionInMainFile(), isExpansionInFileMatching("[.](cpp|cc|cxx|cu)$"), anyOf(hasDeclContext(namespaceDecl(isAnonymous())), allOf(typedefNameDecl(), hasDeclContext(anyOf(translationUnitDecl(), namespaceDecl())), unless(hasDeclContext(namespaceDecl(hasName("inner"), hasDeclContext(namespaceDecl(isAnonymous())))))))).bind("decl")
+    Diagnostic:
+      - BindName: decl
+        Message: "a file-local entity must be defined in 'namespace { namespace inner { ... } }'"
+        Level: Warning
+  - Name: stray-namespace-in-anonymous
+    Query: |
+      match namespaceDecl(isExpansionInMainFile(), isExpansionInFileMatching("[.](cpp|cc|cxx|cu)$"), hasDeclContext(namespaceDecl(isAnonymous())), unless(hasName("inner"))).bind("ns")
+    Diagnostic:
+      - BindName: ns
+        Message: "only 'inner' may sit directly in the anonymous namespace"
+        Level: Warning
+  - Name: static-at-namespace-scope
+    Query: |
+      match namedDecl(anyOf(varDecl(isStaticStorageClass()), functionDecl(isStaticStorageClass(), unless(allOf(anyOf(matchesName("::operator[^A-Za-z0-9_\"]"), hasAnyName("swap", "iter_swap", "iter_move", "begin", "end", "cbegin", "cend", "rbegin", "rend", "crbegin", "crend", "size", "ssize", "empty", "data", "get")), unless(hasAnyParameter(anyOf(hasType(qualType(hasDeclaration(namedDecl(isInAnonymousNamespace())))), hasType(references(qualType(hasDeclaration(namedDecl(isInAnonymousNamespace()))))), hasType(pointsTo(qualType(hasDeclaration(namedDecl(isInAnonymousNamespace())))))))))))), hasDeclContext(anyOf(translationUnitDecl(), namespaceDecl())), isExpansionInMainFile(), isExpansionInFileMatching("[.](cpp|cc|cxx|cu)$")).bind("decl")
+    Diagnostic:
+      - BindName: decl
+        Message: "namespace-scope 'static' is only for operators and ADL-found functions on types from elsewhere; define file-local entities in 'namespace { namespace inner { ... } }'"
         Level: Warning
