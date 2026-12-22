@@ -53,7 +53,8 @@ operator or of a function declared outside the file, on a type from elsewhere, p
 type's namespace (`namespace lib { static std::ostream& operator<<(std::ostream&, const Y&); }`).
 Moving such a function into `inner` breaks it: range-for cannot find `begin`/`end`, and
 `using std::swap; swap(a, b);` silently calls `std::swap`. `wuri-static-overload` is not a
-clang-tidy check, so `NOLINT` does not reach it.
+clang-tidy check, but `NOLINT`, `NOLINTNEXTLINE` and `NOLINTBEGIN`/`NOLINTEND` silence it exactly
+as they silence a clang-tidy check, and need the same approval.
 
 Indicators, checks that only inform, would be in `Checks` but not in `WarningsAsErrors`. There
 are none now. The list is the user's decision: do not edit `.clang-tidy`.
