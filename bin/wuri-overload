@@ -9,6 +9,7 @@ anon_type='hasDeclaration(namedDecl(isInAnonymousNamespace()))'
 usage() {
 	cat <<EOF
 usage: wuri-overload [-p <build-dir>] [--line-filter=<json>] <file>
+       wuri-overload --which      print the clang-query in use
 
 Reports every namespace-scope static function of a source file (.cpp, .cc, .cxx, .cu) that
 overloads neither an operator nor a function declared outside that file. A function that takes
@@ -41,6 +42,10 @@ query_bin() {
 		n=$((n - 1))
 	done
 	return 1
+}
+
+need_query() {
+	q=$(query_bin) || die "clang-query was not found (set WURI_CLANG_QUERY or put clang-query on PATH)"
 }
 
 query() {
@@ -113,6 +118,7 @@ while [ $# -gt 0 ]; do
 			shift
 			;;
 		--line-filter=*) filter=${1#--line-filter=} ;;
+		--which) need_query; printf '%s\n' "$q"; exit 0 ;;
 		-h|--help) usage; exit 0 ;;
 		--) shift; break ;;
 		-*) echo "wuri-overload: unknown option: $1" >&2; usage >&2; exit 2 ;;
@@ -128,7 +134,7 @@ case "$file" in
 	*) exit 0 ;;
 esac
 [ -f "$file" ] || die "no such file: $file"
-q=$(query_bin) || die "clang-query was not found (set WURI_CLANG_QUERY or put clang-query on PATH)"
+need_query
 
 ranges=
 if [ -n "$filter" ]; then

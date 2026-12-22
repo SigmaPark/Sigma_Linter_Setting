@@ -193,6 +193,7 @@ tidy_one() {
 	"$tidy" --quiet $custom --config-file="$config" --header-filter='^$' ${3:+--line-filter="$3"} -p "$db" "$1" 2>&1 \
 		| grep -Ev '^[0-9]+ (warning|error)s? (and [0-9]+ (warning|error)s? )?generated\.$' \
 		|| true
+	WURI_CLANG_QUERY=$query "$overload" ${3:+--line-filter="$3"} -p "$db" "$1" 2>/dev/null || true
 }
 
 count() {
@@ -529,6 +530,7 @@ run_which() {
 	if [ -n "$custom" ]; then
 		echo "custom checks   on"
 	fi
+	echo "clang-query     $query"
 	if p=$(python_bin); then
 		echo "python          $p"
 	else
@@ -549,6 +551,15 @@ setup_tools() {
 			|| die "$tidy is too old for $config: its CustomChecks need clang-tidy 21 or later"
 		custom=--experimental-custom-checks
 	fi
+	overload=$repo/bin/wuri-overload
+	if [ -z "${WURI_CLANG_QUERY:-}" ]; then
+		sibling=$(dirname "$tidy")/$(basename "$tidy" | sed 's/clang-tidy/clang-query/')
+		if [ -x "$sibling" ]; then
+			WURI_CLANG_QUERY=$sibling
+			export WURI_CLANG_QUERY
+		fi
+	fi
+	query=$("$overload" --which) || die "the overload test of rule 9 needs clang-query, which comes with clang-tidy"
 }
 
 while [ $# -gt 0 ]; do

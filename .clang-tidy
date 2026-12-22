@@ -73,8 +73,8 @@ CustomChecks:
         Level: Warning
   - Name: static-at-namespace-scope
     Query: |
-      match namedDecl(anyOf(varDecl(isStaticStorageClass()), functionDecl(isStaticStorageClass(), unless(allOf(anyOf(matchesName("::operator[^A-Za-z0-9_\"]"), hasAnyName("swap", "iter_swap", "iter_move", "begin", "end", "cbegin", "cend", "rbegin", "rend", "crbegin", "crend", "size", "ssize", "empty", "data", "get")), unless(hasAnyParameter(anyOf(hasType(qualType(hasDeclaration(namedDecl(isInAnonymousNamespace())))), hasType(references(qualType(hasDeclaration(namedDecl(isInAnonymousNamespace()))))), hasType(pointsTo(qualType(hasDeclaration(namedDecl(isInAnonymousNamespace())))))))))))), hasDeclContext(anyOf(translationUnitDecl(), namespaceDecl())), isExpansionInMainFile(), isExpansionInFileMatching("[.](cpp|cc|cxx|cu)$")).bind("decl")
+      match namedDecl(anyOf(varDecl(isStaticStorageClass()), functionDecl(isStaticStorageClass(), hasAnyParameter(anyOf(hasType(qualType(hasDeclaration(namedDecl(isInAnonymousNamespace())))), hasType(references(qualType(hasDeclaration(namedDecl(isInAnonymousNamespace()))))), hasType(pointsTo(qualType(hasDeclaration(namedDecl(isInAnonymousNamespace()))))))))), hasDeclContext(anyOf(translationUnitDecl(), namespaceDecl())), isExpansionInMainFile(), isExpansionInFileMatching("[.](cpp|cc|cxx|cu)$")).bind("decl")
     Diagnostic:
       - BindName: decl
-        Message: "namespace-scope 'static' is only for operators and ADL-found functions on types from elsewhere; define file-local entities in 'namespace { namespace inner { ... } }'"
+        Message: "namespace-scope 'static' is only for a function that overloads an operator or a function declared outside this file and takes no type from the anonymous namespace; define file-local entities in 'namespace { namespace inner { ... } }'"
         Level: Warning
